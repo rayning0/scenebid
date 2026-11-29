@@ -46,6 +46,7 @@ SceneBid explores the relation between:
 - [Scaling SceneBid: VOD and live linear TV](#scaling-scenebid-vod-and-live-linear-tv)
   - [VOD: Analyze once, serve many viewers](#vod-analyze-once-serve-many-viewers)
   - [Live linear TV: Analyze each channel feed continuously](#live-linear-tv-analyze-each-channel-feed-continuously)
+  - [Follow one cooking scene through the whole system](#follow-one-cooking-scene-through-the-whole-system)
   - [OpenRTB bid flow for CTV](#openrtb-bid-flow-for-ctv)
     - [Bid Request](#bid-request)
     - [Bid Response](#bid-response)
@@ -514,9 +515,68 @@ Shared context contains the scene description, category, media timestamp, and sa
 
 The SceneBid demo took about 15 seconds (61.4/4 for `qwen3-vl:2b-instruct` model) of vision inference to analyze each 15-second video window. A serial worker at that rate is too slow for a continuous TV channel. Measure whether batching, smaller models, parallelism, or pre-analysis makes the pipeline faster than incoming video. If context arrives too late, a model fails, or a request exceeds its deadline, fall back to a publisher-approved generic ad or no-fill rather than delaying playback. Support discontinuities, channel restarts, and DVR/seek by mapping media timestamps to the viewer's playback position instead of assuming every viewer is at the live edge.
 
+### Follow one cooking scene through the whole system
+
+Let's walk through an example. A viewer watches a live cooking TV channel. A chef starts making pasta in a pan. Our system analyzes that scene once, then uses the resulting context for both an overlay ad and for an upcoming ad break.
+
+**Show cooking overlay ad during a scene**
+
+At a specific channel content time, our analysis worker examines sampled video frames/audio from the publisher's HLS feed. It IDs signals like **cooking, pasta, and cookware**.
+
+We store those context signals with channel ID and content-time interval. That lets the decision service get the right scene later, even if viewers watch the channel at different time delays. We ID an ad opportunity during a cooking scene.
+
+The publisher’s player SDK gets that ad opportunity and requests an ad decision. The decision service gets the matching context and asks programmatic demand (SSP/DSP) for an eligible overlay ad.
+
+If a cookware ad is picked and the viewer is still watching a related scene, the publisher’s player shows the ad as that scene plays.
+
+```mermaid
+sequenceDiagram
+    participant Feed as Publisher HLS feed
+    participant Analysis as Analysis worker/<br/>Context store
+    participant Player as Publisher Player SDK
+    participant Decision as Go decision service
+    participant Demand as SSP/DSP demand
+
+    Feed->>Analysis: Cooking scene: video/audio
+    Note over Analysis: Store cooking context by channel + content time
+    Player->>Decision: Get overlay opportunity + request ad
+    Decision->>Analysis: Look up context for this scene
+    Analysis-->>Decision: Cooking, pasta, cookware
+    Decision->>Demand: Request eligible overlay demand
+    Demand-->>Decision: Eligible cookware ad, or no-bid
+    Decision-->>Player: Overlay decision, or no-fill
+    Note over Player: Show overlay while cooking scene plays
+```
+
+This diagram combines opportunity retrieval with ad decisioning. The player SDK could make two API calls for these.
+
+**Fill SCTE-35 ad break**
+
+```mermaid
+sequenceDiagram
+    participant Feed as Publisher HLS feed
+    participant SSAI as Publisher SSAI
+    participant Decision as Go decision service
+    participant Context as Context store
+    participant Demand as SSP/DSP demand
+
+    Feed->>SSAI: SCTE-35 ad break
+    SSAI->>Decision: Request video ads for break
+    Decision->>Context: Look up pre-break scene
+    Context-->>Decision: Cooking context
+    Decision->>Demand: Request eligible video demand
+    Demand-->>Decision: Video ad response, or no-bid
+    Decision-->>SSAI: Video ad response, or no-fill
+    Note over SSAI: Stitch selected ad into playback manifest
+```
+
+Later, the publisher's SSAI service targets the scene right before an ad break. It asks for video ads from our decision service. By then, our analysis workers have stored available pre-break context. If that context isn’t ready by the SSAI deadline, the decision service uses a publisher-approved fallback or returns no-fill.
+
+Our decision service gets pre-break scene context, asks programmatic demand (SSP/DSP) for video ads, then returns a video ad response or no-fill. The SSAI service stitches selected ads into the viewer's playback manifest. We measure what ads viewers see separately from what we selected.
+
 ### OpenRTB bid flow for CTV
 
-The blue bid request and bid response arrows in both diagrams show the proposed exchange between Go ad decisioning and SSP/DSP demand. [IAB Tech Lab OpenRTB 2.6 specification](https://github.com/InteractiveAdvertisingBureau/openrtb2.x/blob/main/2.6.md)
+The blue bid request and bid response arrows in the VOD and live TV architecture diagrams above show the exchange between "Go ad decisioning" and "SSP/DSP demand." [IAB Tech Lab OpenRTB 2.6 specification](https://github.com/InteractiveAdvertisingBureau/openrtb2.x/blob/main/2.6.md)
 
 ![OpenRTB Reference Model - Request Sequence](img/openrtb_request_sequence.png)
 
