@@ -51,6 +51,7 @@ SceneBid explores the relation between:
     - [Bid Request](#bid-request)
     - [Bid Response](#bid-response)
     - [VAST Response](#vast-response)
+    - [Programmatic Ad Buying Models](#programmatic-ad-buying-models)
   - [Capacity and tradeoffs](#capacity-and-tradeoffs)
 
 ## Demo
@@ -472,8 +473,12 @@ For both requests, the Go decisioning service looks up precomputed scene context
 %%{init: {"flowchart": {"wrappingWidth": 180}}}%%
 flowchart TD
     classDef wide width:180px;
-    L["Publisher live<br/>channel feed: HLS"] --> X["Analysis worker:<br/>video/audio"]
-    X --> K["Kafka: timestamped<br/>observations"]
+    L["Publisher live<br/>channel feed: HLS"] --> INGEST["Poll playlist and fetch<br/>new .ts segments"]
+    INGEST --> DECODE["Decode segments and<br/>map media timestamps"]
+    DECODE -->|audio windows| ASR["Speech-to-text"]
+    DECODE -->|sampled frames| VISION["Vision inference"]
+    ASR --> K["Kafka: timestamped<br/>observations"]
+    VISION --> K
     K --> F["Flink: align/aggregate"]
     F --> R["Redis: recent channel<br/>context"]
 
@@ -492,18 +497,27 @@ flowchart TD
     SSAI ~~~ P
     A ~~~ P
 
-    class L,X,K,F,R,SSAI,P,A,E,B wide
+    class L,INGEST,DECODE,ASR,VISION,K,F,R,SSAI,P,A,E,B wide
     classDef publisher fill:#b91c1c,stroke:#b91c1c,color:#fff;
     class L,SSAI,P publisher
-    linkStyle 0,4,5,6,7,8,9 stroke:#b91c1c
+    linkStyle 0,8,9,10,11,12,13 stroke:#b91c1c
     classDef demand fill:#1d4ed8,stroke:#1d4ed8,color:#fff;
     class B demand
-    linkStyle 11,12 stroke:#1d4ed8
+    linkStyle 15,16 stroke:#1d4ed8
 ```
 
-**Ingest and inference.** The analysis service continuously reads the publisher’s live HLS feed, samples frames and audio with FFmpeg, and runs transcription and vision inference in short windows. It processes each feed once per channel and reuses timestamped observations across viewers. The publisher’s SSAI service uses SCTE-35 cues in the publisher live HLS feed to identify live ad breaks.
+**Ingest and inference.** Follow the channel’s HLS playlist, extract timestamped frames and audio with FFmpeg, and run speech and vision inference in parallel over short windows. Each branch publishes its observations to Kafka as they’re ready. Flink aligns the observations into scene context, and Redis serves that context to the Go decisioning service.
 
-**Timing and decisions.** At larger scale, publish observations to Kafka keyed by channel. **Flink** aligns video, transcript, and scene events using media timestamps and handles late or out-of-order observations. For an initial deployment, a simpler worker plus Redis may be sufficient. Store current and recent channel context in Redis with short expiration.
+| Analysis step | Sample input → output | Why it’s there |
+|---|---|---|
+| **Poll and fetch** | Rolling media playlist → new `segment_104.ts` and its timeline metadata | Process each new segment once per feed and detect discontinuities or restarts. |
+| **Decode and map time** | Segment bytes, program date-time, and presentation timestamps → audio windows and sampled frames tagged with source content time | Give speech and vision a common timeline so their results can be joined later. |
+| **Speech-to-text** | Timestamped audio window → “Add the pasta to the pan,” with start and end times | Capture what’s being said. |
+| **Vision inference** | Timestamped frames → observations such as `pasta`, `frying pan`, and `stovetop` | Capture what’s visible, including objects and actions the speaker never names. |
+
+**Timing and decisions.** At larger scale, Kafka observations are keyed by channel. Flink handles late or out-of-order observations and can combine the transcript and visual evidence into a cooking scene interval. Redis keeps current and recent scene context with a short expiration so both publisher integrations can reuse it. The boxes show processing steps. For an initial deployment, one worker can handle several steps and publish context directly to Redis.
+
+Live analysis runs continuously on a rolling feed and has a deadline for when context is useful. VOD can process a complete asset, retry slower stages, and publish the finished annotations before anyone presses play. [VOD analysis design](#vod-analyze-once-serve-many-viewers)
 
 The publisher’s player SDK requests contextual overlay opportunities and ad decisions from the Go decisioning service using the channel ID and the relevant timestamp on the viewer’s playback timeline. It renders the selected overlay at the intended content time. The publisher’s SSAI service also requests video ads from the Go decisioning service for SCTE-35 ad breaks, identifies each break by its position on the channel timeline, and stitches selected ads into the HLS manifest it serves to the publisher’s player. For both paths, the Go decisioning service retrieves the context for the requested content time and selects eligible demand.
 
@@ -718,6 +732,21 @@ The VAST 4.2 Wrapper in `adm` points to a second VAST document at `VASTAdTagURI`
 ```
 
 **Pacing and frequency capping.** Pacing controls how quickly a campaign spends its budget or delivers impressions over time. A DSP that is ahead of its spending plan can bid on fewer eligible requests. Frequency capping limits repeated exposure (example: up to 3 impressions/day per identifiable household) where allowed. The DSP can enforce advertiser caps using the identity signals and impression history it has. A publisher or SSP can also enforce its own limits, such as avoiding repeat creatives in a pod. Cross-device or cross-publisher caps depend on the identity/measurement coverage available to the party enforcing them.
+
+#### Programmatic Ad Buying Models
+
+The four models differ in who can buy, how ad price is set, and if the publisher reserves inventory.
+
+![BidsCube comparison of programmatic buying models, from broad buyer access to reserved inventory](img/programmatic_buying_models.png)
+
+| Buying model                  | Who can buy                                                                                               | How price is set                                                                                                                               | Inventory commitment                                                                                         |
+| ----------------------------- | --------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| **Programmatic Guaranteed**   | Buyer and publisher negotiate directly. For brand campaigns that need guaranteed inventory.               | Fixed price (CPM) agreed in advance. Highest price.                                                                                            | Publisher reserves inventory and parties commit to an agreed volume and delivery terms. Exclusive inventory. |
+| **Preferred Deal**            | 1 preferred buyer gets preferential access and can say yes or no to eligible impressions. Premium access. | Fixed price (CPM) agreed in advance. If preferred buyer says no, publisher can offer opportunity to other buyers, through PMP or open auction. | No reserved inventory or guaranteed volume. Exclusive inventory.                                             |
+| **Private Marketplace (PMP)** | Invited buyers compete in a private auction. Priority access.                                             | Dynamic auction pricing, based on deal’s floor and rules                                                                                       | No reserved inventory or guaranteed volume in this private auction. Exclusive inventory.                     |
+| **Open Exchange**             | A broad pool of buyers competes in open auction                                                           | Dynamic auction pricing, based on seller’s floor and rules                                                                                     | No reserved inventory or guaranteed volume. Open exchange inventory.                                         |
+
+In cooking channel bid request above, invited buyers can bid under the PMP deal ID with an **$18 CPM floor price**. The open-auction floor for that same request is **$12.50 CPM**. [StackAdapt on programmatic guaranteed and other buying models](https://www.stackadapt.com/resources/blog/programmatic-guaranteed) · [BidsCube comparison and illustration](https://bidscube.com/blog/what-is-a-private-marketplace-pmp-and-how-does-it-work/)
 
 #### Capacity and tradeoffs
 

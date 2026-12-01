@@ -6,7 +6,8 @@ Rehearsal guide for Jan’s interview. The [SceneBid README](../README.md) docum
 
 - **Interview setup**
   - **Opening, requirements, and data model**
-    - [What should I draw and say first?](#what-should-i-draw-and-say-first)
+    - [What should I draw first?](#what-should-i-draw-first)
+    - [What should I say first?](#what-should-i-say-first)
     - [What should I clarify and what are the minimum requirements?](#what-should-i-clarify-and-what-are-the-minimum-requirements)
     - [Which core entities belong on the whiteboard?](#which-core-entities-belong-on-the-whiteboard)
     - [What APIs and system interfaces map to the core entities for live TV and VOD?](#what-apis-and-system-interfaces-map-to-the-core-entities-for-live-tv-and-vod)
@@ -23,6 +24,7 @@ Rehearsal guide for Jan’s interview. The [SceneBid README](../README.md) docum
     - [What does a CTV OpenRTB bid request look like?](#what-does-a-ctv-openrtb-bid-request-look-like)
     - [What does a CTV OpenRTB bid response look like?](#what-does-a-ctv-openrtb-bid-response-look-like)
     - [What does the VAST response look like?](#what-does-the-vast-response-look-like)
+    - [What are different Programmatic Ad Buying Models?](#what-are-different-programmatic-ad-buying-models)
 - **Publisher integrations and content analysis**
   - **API contracts and data flow**
     - [What do the two publisher APIs receive and return?](#what-do-the-two-publisher-apis-receive-and-return)
@@ -84,11 +86,52 @@ Rehearsal guide for Jan’s interview. The [SceneBid README](../README.md) docum
 - **Interview wrap-up**
   - [How do I close the interview in sixty seconds?](#how-do-i-close-the-interview-in-sixty-seconds)
 
-## What should I draw and say first?
+## What should I draw first?
 
-> “We analyze the publisher’s content once and reuse scene context across viewers. For live, we analyze their HLS feed continuously. Our Go service selects contextual ads. The publisher’s player displays overlays, and its SSAI stitches video ads into the stream.”
+Practice live linear TV first, then VOD. For a live TV or FAST prompt, start with this compact end-to-end sketch. Use the cooking scene to trace how the same context can support an overlay during the scene and a video ad at the next break.
 
-Draw **one compact live architecture first** if Jan gives you a FAST problem. Put HLS → analysis → Kafka/Flink → Redis → Go on one side. Put the publisher player and SSAI on the other, with both calling Go, and draw the demand connection. Walk through the cooking scene. If asked about VOD, keep the serving side on the board and swap the analysis path for the VOD pipeline. Draw VOD first if Jan’s scenario starts there.
+If he asks for **both diagrams**, say:
+
+> “The publisher integrations and decisioning path are shared. I’ll first draw the common end-to-end path using live TV, then explain how I’d change the analysis side for VOD.”
+
+That avoids drawing the player, SSAI, decision service, demand, and measurement pipeline twice.
+
+```mermaid
+%%{init: {"flowchart": {"wrappingWidth": 180}}}%%
+flowchart TD
+    classDef wide width:180px;
+    H["Publisher live HLS"] --> ANALYSIS["Analyze channel"]
+    ANALYSIS --> CONTEXT[("Timestamped context")]
+
+    PUB["Publisher player<br />or SSAI"] --> DECIDE["Ad decision service"]
+    CONTEXT --> DECIDE
+    DECIDE <--> DEMAND["Programmatic demand"]
+    DECIDE --> PUB
+    PUB --> EVENTS["Ad events"]
+    class H,ANALYSIS,CONTEXT,PUB,DECIDE,DEMAND,EVENTS wide
+```
+
+Then expand the **publisher** box verbally or on the whiteboard:
+
+- **Player/SDK:** overlay opportunities and rendering.
+- **SSAI service:** video ad requests and manifest stitching.
+
+And expand the **analysis** box only if needed:
+
+> “At larger scale, the worker publishes observations to Kafka, Flink aligns them, and Redis serves recent context. I could start with a simpler worker and store.”
+
+This is still your README design. You’re just revealing it in layers.
+
+| If Jan asks about… | What to draw or explain |
+|---|---|
+| Live analysis | Show the channel workers. At larger scale, they publish observations to Kafka, Flink aligns them by content time, and Redis serves recent context. A worker and context store can support the initial design. [README live architecture](../README.md#live-linear-tv-analyze-each-channel-feed-continuously) |
+| VOD | Swap the live analysis path for S3 ingest, job orchestration, offline analysis, and indexed context keyed by asset version and offset. Keep the decision service and publisher integrations on the board. Start with this version if Jan’s scenario is VOD. [README VOD architecture](../README.md#vod-analyze-once-serve-many-viewers) |
+| The ad transaction | Trace the opportunity from the decision service to the SSP and DSPs, then follow the bid and VAST back to the publisher. [README OpenRTB bid flow](../README.md#openrtb-bid-flow-for-ctv) |
+| Playback | Separate the player’s overlay request and render path from SSAI’s video request and stitching path. [README cooking scene sequence diagrams](../README.md#follow-one-cooking-scene-through-the-whole-system) |
+
+## What should I say first?
+
+> “For this design, we continuously analyze the publisher’s live HLS feed once per channel and reuse timestamped scene context across viewers. Our Go service matches an ad opportunity to the relevant source content time. The publisher’s player requests and renders contextual overlays, and the publisher’s SSAI requests and stitches video ads into its HLS playback.”
 
 | Hello Interview step | What to cover |
 |---|---|
@@ -407,6 +450,12 @@ Point out which impression the bid answers, its CPM, and the creative informatio
 ## What does the VAST response look like?
 
 Point out the video media, duration, and event tracking URLs that the publisher integration can use. [README VAST response XML](../README.md#vast-response)
+
+## What are different Programmatic Ad Buying Models?
+
+> “Programmatic Guaranteed reserves an agreed volume at a fixed price. A Preferred Deal gives 1 selected buyer the option to buy at a fixed price. A Private Marketplace (PMP) auction is invite-only, and the Open Exchange lets a broad pool of buyers compete.”
+
+Use cooking-channel bid request to explain how a PMP deal floor differs from the open-auction floor and from a negotiated fixed price. [README Programmatic Ad Buying Models](../README.md#programmatic-ad-buying-models)
 
 ## What do the two publisher APIs receive and return?
 
@@ -845,11 +894,14 @@ Kafka can carry those events so that downstream components can process them inde
 Your design could use it like this:
 
 ```mermaid
+%%{init: {"flowchart": {"wrappingWidth": 180}}}%%
 flowchart LR
+    classDef wide width:180px;
     W["AI workers"] --> K["Kafka observations"]
-    K --> F["Flink context processing"]
+    K --> F["Flink context<br />processing"]
     F --> R["Redis: recent context"]
-    F --> D["PostgreSQL: retained context"]
+    F --> D["PostgreSQL:<br />retained context"]
+    class W,K,F,R,D wide
 ```
 
 ### What Kafka gives you
@@ -1192,8 +1244,6 @@ If you want, I can:
 
 ## How do I scale VOD analysis across independent assets?
 
-Let’s use a concrete example.
-
 Suppose a publisher gives Kontext **one million VOD videos**, each averaging **30 minutes**, and wants the initial catalog analyzed within **30 days**.
 
 That’s:
@@ -1211,11 +1261,14 @@ The system doesn’t have to process one million videos at once. It needs suffic
 A natural architecture is:
 
 ```mermaid
+%%{init: {"flowchart": {"wrappingWidth": 180}}}%%
 flowchart TD
+    classDef wide width:180px;
     S["S3: source videos"] --> Q["SQS: analysis work"]
-    Q --> CPU["CPU workers: prepare media"]
-    CPU --> GPU["GPU workers: AI inference"]
-    GPU --> OUT["S3 and database: results"]
+    Q --> CPU["CPU workers:<br />prepare media"]
+    CPU --> GPU["GPU workers:<br />AI inference"]
+    GPU --> OUT["S3 and database:<br />results"]
+    class S,Q,CPU,GPU,OUT wide
 ```
 
 The basic unit of work could initially be **one video**, then become **one video chunk** when that improves scheduling, recovery, or parallelism.
@@ -1456,12 +1509,15 @@ That is an average illustrative arrival rate. It does **not** mean you must laun
 A good starting architecture:
 
 ```mermaid
+%%{init: {"flowchart": {"wrappingWidth": 180}}}%%
 flowchart TD
-    H["Publisher HLS feeds"] --> I["Channel ingest workers"]
-    I --> M["Inference worker pool"]
+    classDef wide width:180px;
+    H["Publisher HLS feeds"] --> I["Channel ingest<br />workers"]
+    I --> M["Inference<br />worker pool"]
     M --> K["Kafka observations"]
-    K --> F["Flink context aggregation"]
+    K --> F["Flink context<br />aggregation"]
     F --> R["Redis: recent context"]
+    class H,I,M,K,F,R wide
 ```
 
 ### Channel-ingest workers
@@ -1520,11 +1576,14 @@ Flink documents asynchronous I/O for external requests, including ordered and un
 For example:
 
 ```mermaid
+%%{init: {"flowchart": {"wrappingWidth": 180}}}%%
 flowchart LR
-    K["Kafka: frame requests"] --> F["Flink"]
-    F --> M["External model server"]
+    classDef wide width:180px;
+    K["Kafka:<br />frame requests"] --> F["Flink"]
+    F --> M["External<br />model server"]
     M --> F
     F --> C["Timestamped context"]
+    class K,F,M,C wide
 ```
 
 But this approach needs careful design:
