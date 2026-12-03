@@ -83,6 +83,15 @@ Rehearsal guide for Jan’s interview. The [SceneBid README](../README.md) docum
     - [How do I size a synchronized break and survive a regional failure?](#how-do-i-size-a-synchronized-break-and-survive-a-regional-failure)
     - [How do I isolate publishers and protect viewer data?](#how-do-i-isolate-publishers-and-protect-viewer-data)
     - [How do I prove contextual targeting improves results safely?](#how-do-i-prove-contextual-targeting-improves-results-safely)
+- **Scaling and failure deep dives**
+  - **Reliability and serving**
+    - [How do I handle failures and retries across the live and VOD pipelines?](#how-do-i-handle-failures-and-retries-across-the-live-and-vod-pipelines)
+    - [What keys and partition counts would I use for Kafka, Flink, Redis, and PostgreSQL?](#what-keys-and-partition-counts-would-i-use-for-kafka-flink-redis-and-postgresql)
+    - [How do I recover with seven days of Kafka retention?](#how-do-i-recover-with-seven-days-of-kafka-retention)
+    - [Do live TV and VOD need a load balancer or API gateway?](#do-live-tv-and-vod-need-a-load-balancer-or-api-gateway)
+  - **Reporting and inference cost**
+    - [Are these kappa designs and when should I add reconciliation or OLAP?](#are-these-kappa-designs-and-when-should-i-add-reconciliation-or-olap)
+    - [How do I cut live and VOD inference cost with a temporal montage?](#how-do-i-cut-live-and-vod-inference-cost-with-a-temporal-montage)
 - **Interview wrap-up**
   - [How do I close the interview in sixty seconds?](#how-do-i-close-the-interview-in-sixty-seconds)
 
@@ -681,13 +690,13 @@ There are **three separate decisions** here:
 
 | Decision | Example | Meaning |
 |---|---|---|
-| **How often to check the playlist** | Roughly when new segments are expected | How quickly the worker discovers new media. |
+| **How often to check the playlist** | Every 30 seconds in the baseline | How quickly the worker discovers new media. |
 | **How much video to analyze per window** | Six seconds | How much content is grouped into one analysis unit. |
 | **How often to sample frames** | Every three seconds | How many visual inputs are taken from that video. |
 
 These are related, but they are not the same thing.
 
-For example, a worker might check a playlist multiple times while waiting for a new six-second segment. Once it sees a new segment, it might extract **two frames** and analyze them along with its audio. Or it might combine two segments into a 12-second AI window.
+One poll can discover several new segments. Treat each segment as a separate analysis unit even when they arrive together.
 
 ### A concrete first design
 
@@ -700,7 +709,7 @@ Assume:
 I would start with:
 
 ```text
-Playlist monitoring:  Continuously follow the live playlist
+Playlist monitoring:  Poll one lower-resolution variant every 30 seconds
 Input unit:           Each new ~6-second HLS segment
 Video sampling:       Initially 2–3 representative frames per segment
 Audio:                Transcribe short overlapping audio chunks
@@ -733,17 +742,15 @@ The video model might report a chef, a pan, and pasta. The transcription model r
 
 ### How often should the playlist be checked?
 
-For conventional HLS, follow the playlist according to its update behavior and the HLS protocol rules; don’t blindly assume that a new media segment appears on every poll.
+For the 10K-channel baseline, poll one 640×360 variant every 30 seconds, with jitter across feeds. A one-minute rolling playlist overlaps successive polls at steady state. Fetch only unseen segments. Check freshness, sequence gaps and origin behavior. A missed poll, cache staleness, or a slow retry can consume the overlap.
 
-If the channel publishes six-second segments, checking for new media on roughly that timescale is an intuitive starting point, but actual polling behavior should account for playlist headers, publisher requirements, unchanged playlists, failures, and the HLS version.
-
-For **Low-Latency HLS**, partial segments and blocking playlist reload can change the approach: you may be able to receive updates sooner than a complete segment. Apple documents LL-HLS partial segments and blocking reload behavior.
-
-For Jan, you don’t have to specify an exact HTTP polling algorithm unless he asks. You can say:
-
-> “The worker follows the playlist and processes newly available segments or partial segments, depending on the publisher’s HLS format.”
+A 30-second poll adds roughly 15 seconds of discovery delay on average and nearly 30 seconds in the worst case under regular updates. It fits feeds where pre-analysis or playback delay gives enough lead time. For time-sensitive overlays or sports, measure the full path from source availability through discovery, inference, context publication, decisioning, and creative readiness. If the lead time is too short, poll closer to segment publication or use a publisher-supported push or LL-HLS mechanism. Keep work ordered by useful deadline so an old batch cannot starve fresh segments. [Live HLS playlist reload rules](https://www.rfc-editor.org/rfc/rfc8216.html#section-6.3.4)
 
 ## How do I choose the analysis window?
+
+> “Start with one six-second segment as the live inference unit. It is simpler to identify, retry, and publish, and it avoids waiting for another segment. Let Flink join adjacent evidence into a scene when needed.”
+
+Two consecutive segments give speech and visuals more continuity, especially for sentences or actions that cross the boundary. A fixed 12-second unit can add up to six seconds of media wait if the second segment is unpublished. When both are already fetched, the main tradeoffs are model input size and a wider retry unit. Keep six seconds as the baseline and use a bounded audio overlap or a targeted two-segment pass when confidence is low and the deadline permits. Deduplicate overlapping evidence and avoid joining across discontinuities, program changes, or inserted ads.
 
 The answer depends primarily on **deadline, context quality, and cost**.
 
@@ -765,7 +772,7 @@ Example: analyze every **six seconds**.
 
 ### Longer windows
 
-Example: analyze **15 seconds** at a time.
+Example: analyze **two consecutive six-second `.ts` segments** as one roughly **12-second** window when a sentence or action spans the boundary.
 
 **Advantages:**
 
@@ -779,7 +786,7 @@ Example: analyze **15 seconds** at a time.
 - A window can contain multiple scenes or cross a program/ad boundary.
 - The system needs care when assigning one label to the whole window.
 
-Your SceneBid README already notes that its **15-second windows can cross commercial boundaries**. That’s a concrete example you can use with Jan.
+Keep both segments on the same continuous program timeline. The demo’s 15-second windows illustrate how a fixed window can cross a commercial boundary. [README demo analysis settings](../README.md#analysis-worker-command-and-parameters)
 
 ### The important latency calculation
 
@@ -1018,7 +1025,7 @@ Suppose:
 
 ```text
 Topic: channel-observations
-Partitions: 12
+Partitions: 64
 ```
 
 The producer sends each event with a key such as:
@@ -1055,7 +1062,11 @@ It makes channel-based processing natural:
 
 > “All observations for the same channel go through the same logical stream, so a consumer can maintain channel-specific context.”
 
-If Kontext monitors **350 channels**, we do **not** need 350 topics. We can use one topic with a suitable number of partitions and many channel keys.
+For **10,000 channels**, imagine one Kafka topic named `channel-observations` with **64 partitions** for an initial load test. A topic is the named stream. A partition is one ordered log within that stream. The key tells the producer which log to write to. For example, the cooking channel’s vision and transcript records both use `publisher-1:cooking-channel`, so both go to partition 3 in the example above. The sports channel can share partition 3 and still have its own records and Flink state. With 10,000 channel keys, you would average about **156 keys per partition** if they were evenly distributed.
+
+- **Estimate the record rate.** If each channel publishes one vision record and one transcript record every six seconds, that’s about **3,300 records/s** across the topic, or **52 records/s per partition** on average. At 1 KB per record, that’s about **3.3 MB/s** before replication. These are observations, independent of the viewer-facing ad request rate.
+- **Check the busiest partition.** The average hides uneven traffic. Suppose partition 3 receives 200 records/s during synchronized fetch batches and its consumer processes 150/s. Its backlog grows by 50 records/s while that burst lasts. Check whether it catches up before the context is too old to serve.
+- **Fix the bottleneck you measured.** If several busy feeds land together, redistribute them across more partitions and give the consumer group capacity to read those partitions. If one feed alone produces 200 records/s, adding partitions leaves that key together. First reduce excess observations or parallelize the expensive work before grouping by feed. If every partition falls behind because Redis writes are blocked, fix the Redis write path.
 
 ### Two important limits
 
@@ -1472,39 +1483,38 @@ If transcription and vision need different GPU resources, size them separately. 
 
 ## How do I estimate scale for live TV?
 
-> “I size live analysis by the number of channel feeds and decision serving by concurrent viewers. With 350 channels and 500,000 concurrent viewers, I’d expect about 1,667 decision requests per second on average. I’d plan for about 16,700 requests per second as a first pass, then load-test synchronized breaks separately.”
+> “I’d size analysis for 10,000 feeds and decision serving for 10 million concurrent viewers. Three opportunities every ten minutes gives 50,000 decisions per second on average. A 10× peak target is 500,000 per second. I’d model a synchronized sports break separately.”
 
-These figures are illustrative design assumptions. The decision rate assumes one request per opportunity across overlays and video breaks, before retries.
+These are illustrative planning assumptions. Assume one request per opportunity across the overlay and video paths, before retries.
 
-| Assumption | Example value |
+| Input or derived load | Whiteboard estimate |
 |---|---:|
-| Live channel feeds analyzed | 350 |
-| Average HLS segment duration | 6 seconds |
-| Average concurrent viewers | 500,000 |
-| Average ad opportunities | 2 per viewer per 10 minutes |
-| Average decision traffic | About 1,667 requests per second |
-| Initial peak-to-average factor | 10× |
-| Initial peak serving target | About 16,700 requests per second |
-| Decision API latency target | p95 under 150 ms and p99 under 200 ms |
-| Publisher timeout for the decision API call | 250 ms |
+| FAST channels | 10,000 |
+| Average total concurrency | 10 million viewers |
+| Opportunities per viewer | 3 per 10 minutes |
+| Average decision rate | 10M × 3 ÷ 600 = 50K requests/s |
+| Decisions per day at that average | 50K × 86,400 ≈ 4.3B |
+| Initial peak target | 50K × 10 = 500K requests/s |
+| Manifest reads | 10K × 2 per minute ≈ 330/s |
+| Six-second segments across one variant per feed | 10K ÷ 6 ≈ 1,700 segments/s |
+| Decision API targets | p95 < 150 ms, p99 < 200 ms, publisher timeout 250 ms |
 
-- **Analysis.** At one source rendition per feed, 350 feeds ÷ 6 seconds gives about 58 new source segments per second on average. Analyze each feed once and share its context across viewers. Size inference using the sampling cadence and measured model throughput. [Live channel analysis sizing](#how-do-i-scale-live-channel-analysis)
-- **Average serving traffic.** 500,000 concurrent viewers × 2 opportunities ÷ 600 seconds ≈ 1,667 decision requests per second. Use concurrency and opportunity frequency measured over the same period.
-- **Burst traffic.** If a major live break triggers 120,000 session-specific decisions over six seconds, that break alone averages 20,000 requests per second before retries. Load-test it on top of background traffic, with sharper subsecond peaks. The actual request rate depends on how the publisher batches or staggers requests. [Synchronized breaks and regional failure](#how-do-i-size-a-synchronized-break-and-survive-a-regional-failure)
-- **Deadline.** The latency targets measure the decision API. The publisher’s 250 ms timeout applies to that call. The publisher also budgets time for creative readiness and stitching before it must publish the playlist. [README capacity and tradeoffs](../README.md#capacity-and-tradeoffs)
+Poll one lower-resolution variant per channel, for example 640×360, twice per minute. A one-minute playlist holds about ten segments. Each steady-state poll discovers about five new ones, which explains the gap between ~330 manifest reads and ~1,700 new segments per second. At an illustrative 500 kbps per variant, ingest bandwidth is about 5 Gbps before overhead and retries. Lower resolution can reduce transfer and decode work. Measure inference savings too, since some models normalize input resolution internally.
+
+The 250 ms timeout covers the decision call. The publisher needs separate time for media readiness and stitching. Estimate measurement traffic independently from decision QPS. [Live polling cadence](#how-often-should-i-analyze-the-live-hls-feed) · [Sports burst and failover](#how-do-i-size-a-synchronized-break-and-survive-a-regional-failure) · [README capacity and tradeoffs](../README.md#capacity-and-tradeoffs)
 
 ## How do I scale live channel analysis?
 
 Live TV differs because each channel keeps producing media. You can’t just let the backlog grow until tomorrow.
 
-Suppose you monitor **350 channels**, each producing an average six-second segment:
+Suppose you monitor **10,000 channels**, each producing an average six-second segment:
 
 ```text
-350 channels / 6 seconds
-≈ 58 new segments per second
+10,000 channels / 6 seconds
+≈ 1,700 new segments per second
 ```
 
-That is an average illustrative arrival rate. It does **not** mean you must launch 58 GPU jobs per second. HLS segments can arrive in bursts, and the number and size of inference requests depend on your sampling and grouping strategy.
+That is an average illustrative arrival rate. Size GPU pools from measured segments per second per GPU at the latency target, then allow headroom for bursts and failures. HLS segments can arrive in bursts, and the number and size of inference requests depend on your sampling and grouping strategy.
 
 A good starting architecture:
 
@@ -2105,7 +2115,9 @@ For each request, we might record:
 
 > “I size serving for the burst at a popular break and share the work that is common to its viewers. If a region or dependency fails, I preserve the publisher’s deadline and let playback use its fallback.”
 
-With an illustrative 120,000 session-specific calls arriving over six seconds, the average across those six seconds is 20,000 requests per second before retries. Load-test sharper subsecond peaks and failover traffic. Prewarm shared context and autoscale against scheduled breaks when possible. Coalesce reads for the same feed, epoch, context window, and version. Scope decision deduplication to the publisher, break, and session when eligibility differs. Bound per-publisher concurrency and retry only within the original deadline.
+At a Super Bowl scenario with **15M peak concurrent viewers**, model how many unique decision calls the publisher actually makes. If all 15M require a decision within 30 seconds, the break alone averages **500K requests/s**. Over six seconds it averages **2.5M requests/s**, before retries and background traffic. These are burst scenarios. The 30-second option assumes enough advance notice and a valid decision window.
+
+Before kickoff, reserve regional API and partner capacity, prewarm shared context and creative readiness with the publisher, and rehearse a break plus a regional failure. Where cue lead time permits, prefetch and stagger requests under publisher control. Reuse eligible decisions only within their allowed scope. If 1,000 requests on one API instance need the same sports scene at once, make one Redis read and let those requests share it. Cache the scene briefly on API instances across the region. Each request still evaluates its own ad eligibility. Reserve headroom for other publishers, enforce concurrency limits, and return a deadline-safe fallback when demand saturates. The publisher owns the video stream and SSAI fallback. One or two hot sports channels may dominate serving and measurement traffic while each still needs only one analysis feed.
 
 For regional recovery, define the freshness and replay window from the product’s availability target. Replicate or rebuild shared context in a warm region, keep publisher policies versioned, and carry the same request identity to avoid a second auction on retry where the contract supports it. If frequency-cap or budget state cannot be safely read or updated, use only publisher-approved options that do not require that state, or return no-fill. Exercise the failover with a load test and confirm playback continues when both decision paths are unavailable.
 
@@ -2121,7 +2133,97 @@ For example, publisher `p1` can ask for `cook1/e9` under its own credentials. De
 
 Start with human-labeled scenes covering fast cuts, weak audio, inaccurate timestamps, and unsafe adjacency. Measure category accuracy, unsafe misses, alignment errors, and how often context is ready before serving. For example, verify that a cookware match belongs to the pasta segment and does not bleed into the following scene. Keep the model version and evidence for review. Shadow-score a new model or policy and compare changes in eligibility before it can affect playback.
 
-For a limited rollout, assign eligible sessions consistently to contextual targeting or the publisher’s existing baseline. Keep demand access and slot constraints comparable, and monitor rendered overlay engagement or revenue per eligible opportunity alongside fill, deadline misses, playback disruption, and safety incidents. Roll back to the previous model or publisher policy if the agreed guardrails are exceeded.
+For a limited rollout, assign eligible sessions consistently to contextual targeting or the publisher’s existing baseline. Keep demand access and slot constraints comparable, and monitor rendered overlay engagement or revenue per eligible opportunity alongside fill, deadline misses, playback disruption, and safety incidents. For example, if the rollout’s deadline miss rate goes above an agreed 1% limit, switch those sessions back to the previous model or policy and compare the timeout traces.
+
+## How do I handle failures and retries across the live and VOD pipelines?
+
+> “For live, I retry while the context can still help a viewer, then mark a gap and move forward. For VOD, I resume from durable checkpoints and publish only a complete version. Both paths use stable IDs so a retry can safely repeat an operation.”
+
+The following policies are illustrative. [README architectures](../README.md#scaling-scenebid-vod-and-live-linear-tv)
+
+| Live step | Failure, overload, and recovery |
+|---|---|
+| HLS poll and fetch | Give one ingest worker temporary ownership of a feed. If worker A stops renewing ownership, worker B takes over with a newer token. When A returns and tries to mark segment 104 complete, reject its old token so it cannot overwrite B’s progress. Jitter polls, bound fetch concurrency per origin, and retry transient errors within the useful window. A segment key can be `publisher/channel/feed_epoch/variant/discontinuity_sequence/media_sequence`. Ignore signed query strings as identity. Persist a recent completion ledger and detect sequence gaps after reassignment. |
+| Decode and map | Retry a transient download or decoder crash once if time permits. Reject corrupt bytes and invalid time mappings, record the affected interval as unavailable, and re-anchor after a discontinuity. Continue with newer segments when older ones have expired. |
+| Speech and vision | Use separate bounded pools with deadline-aware microbatching and per-feed quotas. Speech can use validated captions when available. Emit partial evidence with missing modalities marked, and apply stricter fallback when safety evidence is missing. An observation ID includes source unit, modality, and analysis version. Publish before marking the unit complete, so a crash can cause a replay with the same ID. |
+| Kafka and Flink | Batch producer sends within the latency budget. If Kafka stops accepting writes, save observations to a bounded local buffer or durable temporary storage. Retry after recovery if they are still useful. For example, drop a five-minute-old overlay observation if every supported viewer has already passed that scene. Retry while useful and alert on lag. Flink restores checkpointed state and offsets, deduplicates observation IDs, and can publish revisions if late evidence is still useful. |
+| Context storage | Redis failover can lose recent cache writes. Rebuild from the context topic and use bounded in-process caching for still-valid entries. Skip stale, absent, or safety-incomplete context under publisher policy. |
+| Go decisioning and demand | Load-balance healthy instances, limit per-publisher and per-partner concurrency, propagate deadlines, and reuse a decision keyed by publisher, session and opportunity on safe retry. Under overload shed expired work first. If eligible demand or required state is unavailable, return no-fill or the agreed fallback by the deadline. |
+| Publisher playback and measurement | Publisher SSAI uses slate, house ads, or underlying break content according to policy. The player skips an unavailable overlay. A separate ingestion path validates stable event IDs and retries durable delivery without delaying playback. |
+
+**Empty, black, or silent channels.** Track playlist age, media-sequence progress, segment fetch results, track presence, frame luminance, and audio energy. A black frame or quiet scene can be valid. Over several segments, combine those signals with decoder and origin health before flagging a blackout. For example, a stalled sequence plus repeated segment 404s marks a gap and opens a per-feed circuit breaker. Retry occasional probes and resume from the newest useful segment when the feed recovers. An advancing feed with sustained black video and silence gets an unavailable context interval under the agreed policy. Preserve unaffected modalities if useful and avoid inferring safety or carrying stale context across the gap.
+
+| VOD step | Failure, overload, and recovery |
+|---|---|
+| Publisher upload or MRSS → S3 | Keep immutable source versions. Retry transient transfers with backoff, validate the uploaded size/checksum, and reconcile the source catalog with scheduled jobs to recover missed notifications. |
+| EventBridge/SQS → Step Functions | Absorb upload bursts in SQS, bound workflows by worker capacity, and dedupe on publisher, asset version, and analysis version. Acknowledge delivery after a durable workflow handoff. Move repeatedly failing messages to a dead-letter queue and alert. |
+| CPU probe, shots and extraction | Write chunk artifacts to S3, then commit a checkpoint manifest after validating outputs. A retry reuses committed chunks. Flag unsupported or corrupt media for review rather than repeatedly retrying it. |
+| AWS Batch speech and vision | Track chunk heartbeats, job exits and wall-time limits. Retry failed chunks with bounded backoff after a worker loss. Split an out-of-memory chunk or route it to an appropriate worker. Queue GPU work independently from CPU work. |
+| Merge, validate, publish → PostgreSQL | Verify expected chunks, source version and time coverage, then atomically promote a complete analysis version. Use uniqueness constraints and conditional upserts. During database failover, retry the same publish operation and keep serving the previous published version where valid. |
+| PostgreSQL → Redis and serving | If 100 requests miss Redis for the same published asset version, share one PostgreSQL read. Limit total fallback reads. When that limit is reached, use a still-valid cached result or return no-fill so a cache outage does not overwhelm the database. Use the same decision and measurement safeguards as live. Publisher playback continues under its own fallback. |
+
+**Checkpoint example.** For `p1/pasta42/v3/model7`, 17 of 20 chunks are committed. Chunk 18 stops heartbeating, so the workflow times it out and retries the three uncommitted chunks as needed. Each attempt writes to a temporary location and only a fenced or conditional commit can install its result. If a worker died after committing but before acknowledgment, the retry finds the completed checkpoint. Preserve the previous published version until all 20 chunks validate. If allowed retries run out, alert an operator. After they fix an expired source credential, they can restart the same job and keep the 17 completed chunks.
+
+**Authorization.** Use scoped publisher credentials for HLS and service roles for internal S3 access. An expiring signed upload or read URL is useful when delegating access to a particular object. Refresh expired access through the authorized integration. Keep tokens out of logs and deduplication keys. Publisher playback URL signing is a separate ownership decision.
+
+## What keys and partition counts would I use for Kafka, Flink, Redis, and PostgreSQL?
+
+> “I partition context by feed and high-volume playback events by decision or session. A popular channel still produces one analysis feed. Its hotspots are typically shared context reads, auctions, or reporting aggregates.”
+
+These partition counts are starting points for a load test. Measure records and bytes per second on the busiest partition, and repeat the test with fewer workers to see how quickly the survivors catch up.
+
+| Stream | Kafka key and trial partitions | Flink key and output |
+|---|---|---|
+| `live.observations` | `p1:cook1:e9`, 64 partitions. Vision and speech records carry interval, modality, stable observation ID, and model version. | `keyBy(publisher, channel, epoch)` aligns evidence and emits a revision for a source interval. |
+| `live.context` | `p1:cook1:e9`, 64 partitions. Value includes interval, confidence, safety, revision, and evidence IDs. | A consumer writes revision 2 to Redis and ignores revision 1 if Kafka delivers it again. Replay archived records to rebuild the cache. |
+| `ad.playback.events` | `publisher:decision_id`, 256 trial partitions on a separate capacity budget. Value carries event ID, ad instance, event type and playback time. | Dedup by event ID under the event contract, then aggregate by campaign, event-time minute and `hash(decision_id) % 32`. Merge the partial counts by campaign and minute. Publish replacement totals or versioned partials, with idempotent sink writes. |
+
+At an illustrative **500K playback events/s**, 256 partitions average about **2K events/s per partition** before skew. Measure at real record sizes and replication settings. The 500K decision request target does not directly determine playback event rates. A pod may yield multiple milestones per ad, while some decisions yield none. If a raw stream grows, increase parallelism and plan a controlled repartition or topic migration when key ordering matters. Kafka ordering is per partition. Changing partition counts can move a key. [Hello Interview Kafka lesson](https://www.hellointerview.com/learn/courses/system-design/lesson/scaling-writes/kafka) · [Apache Kafka design](https://kafka.apache.org/43/design/design/)
+
+**Flink timing.** Start with a six-second source segment interval and event-time alignment on its actual bounds. Publish a provisional update as soon as usable evidence is available, optionally coalescing updates for up to one second. An illustrative two-second watermark lag and six seconds of allowed lateness apply when observations arrive continuously. With 30-second polling batches, publish the ready observations immediately, configure idleness and lateness based on observed lag, and avoid waiting for the next batch to advance the watermark before serving. Mark coverage and completeness explicitly. Merge adjacent compatible results when useful, and emit revision updates for still-relevant context. Separately, reporting uses one-minute event-time buckets with illustrative five-second provisional updates and corrections for late events. For example, at 20:15:10 wall-clock time Flink has vision for source interval 20:15:00–06 and publishes revision 1. Speech arrives a second later and adds “pasta” in revision 2. The API can use revision 1 if policy allows it, even if the next Flink recovery checkpoint is still 20 seconds away.
+
+**Redis example.** In the key names below, the hash tag keeps the two keys for one feed epoch in the same cluster slot. Use UTC epoch milliseconds for scores, with readable times in the values for this example.
+
+```text
+ctx:{p1:cook1:e9}:starts   ZSET   score=<epoch ms for 20:15:00Z> member=w104
+ctx:{p1:cook1:e9}:windows  HASH   field=w104
+value={"from":"20:15:00Z","to":"20:15:06Z","rev":2,"tags":["pasta","cookware"],"safety":"eligible","coverage":["vision","speech"]}
+```
+
+For a viewer at source time `20:15:04Z`, find the latest start at or before that time. Redis finds `w104` at `20:15:00Z`, and the service returns its pasta and cookware tags because the interval ends at `20:15:06Z`. At exactly `20:15:06Z`, look for the next window. If it is missing, return no eligible context for that position. Keep the serving windows non-overlapping, or query candidate overlaps explicitly. Update the index and record together, reject older revisions, and prune members and records outside retention. Start with an illustrative 30-minute live history if it covers the supported delay. For very hot reads, replicate shared immutable context in regional and process-local caches, coalesce misses, and bound cache age. Keep viewer-specific decisions scoped to eligibility and session.
+
+**PostgreSQL.** Start with a highly available writer and use replicas for read-heavy workloads that tolerate replication lag. Index VOD lookup by publisher, asset ID, version, and start offset. Add table partitioning when pruning or retention warrants it. If one writer is measurably saturated after batching and cache fixes, distribute assets by a hash of publisher and asset ID so each asset’s versions stay together. Avoid a write per playback event in the metadata database. For actual inference overload on one feed, distribute pure work by segment or modality before Flink regroups by feed and source time. Salt associative counters, while preserving per-feed scene alignment. [Hello Interview sharding lesson](https://www.hellointerview.com/learn/courses/system-design/lesson/thinking-in-scale/sharding)
+
+## How do I recover with seven days of Kafka retention?
+
+> “Kafka gives me a bounded replay window. I store Flink checkpoints outside Kafka, make sinks safe to replay, and archive the records I need beyond seven days.”
+
+- **Broker failure.** An illustrative multi-AZ setup uses three replicas, `min.insync.replicas=2`, and idempotent producers with `acks=all`. If the cluster cannot accept writes, retry with backoff. For billable events, acknowledge only after Kafka confirms the write or a separate durable store has saved it for later delivery. For example, if Kafka is down, save event `evt9` in that store and publish it when Kafka recovers. Keep `evt9` unchanged so a retry counts once. For expired live inference, record and surface gaps. [Apache Kafka replication and retention](https://kafka.apache.org/43/design/design/)
+- **Processor or sink failure.** For example, checkpoint Flink to durable object storage every 30 seconds, then restore source offsets and keyed state after a crash. Keep the context sink idempotent by interval and revision, and reporting writes idempotent by aggregate key and version. Buffer through Kafka on sink outages within retention. Monitor oldest unread offset age, archive lag, storage limits, and time to catch up. Seven-day retention applies even while consumers are down, and size-based limits must support the target. [Apache Flink checkpointing](https://nightlies.apache.org/flink/flink-docs-stable/docs/dev/datastream/fault-tolerance/checkpointing/)
+- **Long or regional outage.** Archive required raw measurement events and selected observations to durable object storage, with event IDs and completeness manifests by source partition and offset range. Recover older ranges from the archive and bridge to Kafka at a known boundary. Replicate critical archives or outboxes across regions if the RPO requires it. A Kafka-to-S3 consumer cannot recover records that never reached Kafka, so buffer critical inputs durably upstream during broker unavailability. If the source media also expired and no copy exists, record the loss rather than promising replay. Store source media only where rights and recovery needs justify it.
+
+## Do live TV and VOD need a load balancer or API gateway?
+
+> “Both share a regional load-balanced decision tier. I add a gateway when partner authentication, quotas, or API management warrant it, and measure that hop against the deadline.”
+
+An illustrative path is `publisher SSAI → regional load balancer → healthy stateless Go instance → decision or no-fill`. An L7 load balancer spreads traffic across zones, terminates TLS where appropriate, and drains failed instances. It can handle routing while the service validates partner credentials. A managed API gateway can add centrally managed authentication, per-tenant throttles, and version routing if its quotas, cost, and added latency work at peak. Avoid retry amplification across layers. Keep event ingestion isolated from decision traffic. VOD uploads go straight to object storage with scoped access and workers consume queues. Live ingest polls publisher origins. Neither media path needs to pass through the decision gateway.
+
+## Are these kappa designs and when should I add reconciliation or OLAP?
+
+> “Live context has a kappa-style replay path through Kafka and Flink. VOD analysis is a batch pipeline. I’d separately reconcile billable events from archived raw data, and rerun AI only for sampled evaluation or targeted backfills.”
+
+- **Recover streaming state.** Replay durable observations into the same aggregation logic or a shadow output and compare it with the serving view. For example, rerun `p1:cook1:e9` from 20:00 to 20:10 and compare window revisions. Replay existing observations when the aggregation was wrong. Re-run inference on retained media or frames when the model output itself was wrong. Publish repairs with explicit versions after validation.
+- **Reconcile measurement where the stakes justify it.** The Ad Click Aggregator example adds a periodic batch check alongside streaming aggregates. Here, archive qualified inputs and compare finalized counts per publisher, campaign, minute and event type. Start with a scheduled SQL or batch job over S3. Use Spark when data volume or joins warrant it. For example, if the dashboard shows 9,980 starts for campaign C at 20:15 and the archived events yield 10,000 unique valid starts, publish a correction that replaces the count with 10,000. Applying the same correction twice still leaves 10,000. Reconcile decisions, reported playback, accepted beacons and partner campaign delivery at the appropriate grains. A selected ad alone contributes no impression. [Hello Interview Ad Click Aggregator review](https://www.hellointerview.com/learn/courses/system-design/lesson/scaling-writes/review-ad-click-aggregator)
+- **Evaluate model quality separately.** Sample replayable live and VOD assets, compare speech to synchronized caption references and vision to human-labeled frames. Captions can lag or paraphrase. Validate Flink with deterministic replay fixtures and compare persisted intervals and counts against expected results. For example, check whether a pan was labeled at the right time and whether published context stayed within the approved scene. Run this on releases, incidents, and representative samples before funding continuous duplicate AI processing.
+- **Add OLAP when the query workload calls for it.** S3 columnar files and scheduled aggregates can support early reporting. If advertisers need interactive queries over campaign, publisher, creative, and time at high concurrency, load aggregates into an OLAP store such as Redshift. Example input is validated minute-level playback metrics, and output is a campaign completion-rate report. Keep it off the ad decision path.
+
+## How do I cut live and VOD inference cost with a temporal montage?
+
+> “I’d sample frames with FFmpeg and try a small time-ordered contact sheet as the first visual input. I’d measure whether it lowers cost at the same quality, and send full frames only for ambiguous or safety-sensitive cases.”
+
+- **Live.** Decode one low-resolution variant, sample two or three frames per six-second unit, and keep their source timestamps. For example, tile frames at +1, +3 and +5 seconds left to right and ask the model to cite tile numbers for cookware or brand evidence. Build the grid inside the current unit to avoid waiting on the next segment. Use validated captions or voice activity detection where appropriate, and bound batching by how soon context is needed.
+- **VOD and reruns.** Use FFmpeg shot detection and representative frames to build a montage per shot group. Cache results by asset version or content hash, sampling recipe, model, and prompt version. For a rerun of a known episode, map the channel’s source timeline to the exact asset version and reuse its durable annotations. Reanalyze changed edits, unmatched intervals, and live inserts. Expire routine live segments and low-value observations after the useful recovery window.
+- **Measure the tradeoff.** Compare GPU-seconds, visual tokens, cost per video hour, p95 time to ready context, and recall for short appearances, text, logos, and unsafe scenes. Grid downscaling can hide small details, and a larger composite may still use many tokens depending on the model. Preserve tile-to-frame timestamps and escalate uncertain tiles to crop or frame inference. The engineering example applies montages to ad brand recognition. Its savings are a hypothesis to test for program context. [Temporal montage engineering example](https://code.tubitv.com/adrise-brand-intelligence-how-we-use-ai-to-recognize-brands-in-ad-video-bc036aeeabf1)
 
 ## How do I close the interview in sixty seconds?
 
