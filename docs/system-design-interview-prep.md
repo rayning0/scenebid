@@ -56,6 +56,7 @@ Rehearsal guide for Jan’s interview. The [SceneBid README](../README.md) docum
   - **Live inference and scaling**
     - [How do I estimate scale for live TV?](#how-do-i-estimate-scale-for-live-tv)
     - [How do I scale live channel analysis?](#how-do-i-scale-live-channel-analysis)
+      - [What runs the live inference worker pool?](#what-runs-the-live-inference-worker-pool)
     - [Should Flink run the models?](#should-flink-run-the-models)
 - **SSAI and programmatic video ads**
   - **Cue detection, media preparation, and stitching**
@@ -1543,11 +1544,19 @@ Each worker owns or is assigned some set of channels. It:
 
 You can scale ingest workers by assigning channels across instances.
 
-### Inference workers
+### What runs the live inference worker pool?
 
-Rather than starting a new GPU process for every HLS segment, keep models loaded in a **persistent worker pool** or use a model-serving system.
+> “I’d run three long-lived ECS services on EC2. CPU tasks poll and decode the feed. Two independently scaled GPU services handle speech and vision. The CPU worker calls both services in parallel, and Kafka carries their completed observations to Flink.”
 
-The workers can process requests from many channels. Batching may improve GPU efficiency, but waiting to fill a batch also adds latency. The live deadline sets how long you can afford to wait.
+| Live box | Proposed deployment | Example input → output |
+|---|---|---|
+| Decode segments and map media timestamps | FFmpeg and timestamp-mapping code in the feed ingest service on CPU EC2 instances. One task can own multiple feeds. | `cook1/e9/segment_104.ts` and its playlist time anchor → six seconds of PCM audio and three sampled frames with source timestamps. |
+| Speech-to-text | A separate ECS service on GPU EC2 instances, with a warm Whisper model in each task. Benchmark a smaller CPU model before committing to GPU speech. | Timestamped PCM → “Add the pasta to the pan,” with its source start and end times. |
+| Vision inference | Another ECS service on GPU EC2 instances, with a warm vision model in each task. | Three source-timestamped frames or a montage → observations such as pasta and cookware with supporting frame times. |
+
+The ingest task sends two internal RPCs with the same segment identity and a deadline. It publishes each successful result to Kafka as it arrives using a stable observation ID. If speech completes and vision times out, publish speech, record the missing vision result, and advance to the next segment. Retry only while the result can still arrive in time. Bound the number of outstanding requests so a slow model cannot fill the ingest task’s memory or delay newer segments indefinitely.
+
+Keep a minimum number of warm tasks and GPU instances. Scale each model separately using sustained queue age, deadline misses, and measured capacity per replica. For example, when vision requests start waiting while speech remains current, add vision replicas and, if needed, GPU instances to place them on. ECS runs and replaces the containers. The application handles feed assignment, request deadlines, and inference results. Step Functions and AWS Batch remain the VOD path for tracking and retrying finite asset jobs. [AWS ECS GPU task definitions](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/ecs-gpu.html)
 
 ### Context aggregation
 
@@ -1575,55 +1584,9 @@ If you intentionally skip work to catch up, mark the resulting gap. Don’t serv
 
 ## Should Flink run the models?
 
-**Yes.** There are several ways it could be involved:
+> “No. In this design, the live inference services run the models before Kafka. Flink reads their completed observations and combines them by channel and source content time.”
 
-1. A Flink operator can process records in parallel and perform computation.
-2. A Flink job can use asynchronous I/O to call an external model-serving service.
-3. Flink can receive completed model observations and aggregate them by channel and event time.
-
-Flink documents asynchronous I/O for external requests, including ordered and unordered result handling.
-
-For example:
-
-```mermaid
-%%{init: {"flowchart": {"wrappingWidth": 180}}}%%
-flowchart LR
-    classDef wide width:180px;
-    K["Kafka:<br />frame requests"] --> F["Flink"]
-    F --> M["External<br />model server"]
-    M --> F
-    F --> C["Timestamped context"]
-    class K,F,M,C wide
-```
-
-But this approach needs careful design:
-
-- Bound the number of outstanding requests.
-- Set timeouts and retry policies.
-- Handle inference results arriving out of order.
-- Consider backpressure.
-- Plan for checkpoint recovery and possible duplicate external requests.
-- Keep large video/frame data out of checkpointed state where practical; pass references when appropriate.
-- Ensure the model service has its own GPU scaling and admission control.
-
-**Flink’s parallelism does not automatically create GPU capacity.** It can issue more work, but the inference service still needs enough model replicas and hardware to handle it.
-
-### Should you call the model directly from Flink?
-
-It can be reasonable if the system already uses Flink and the team wants one stream-processing graph. But for your interview design, I’d use a clearer separation:
-
-```text
-Ingest workers → AI inference pool → Kafka observations → Flink → context store
-```
-
-That makes it easy to explain:
-
-- The AI pool owns model loading, batching, and GPU utilization.
-- Kafka carries the results.
-- Flink owns time-aware combination and stateful processing.
-- Redis/PostgreSQL serve and retain context.
-
-That said, don’t frame this as the only valid architecture. It’s a practical starting point.
+For example, vision publishes a cookware observation for `cook1/e9` from 20:15:00 to 20:15:06. Speech later publishes a transcript for 20:15:01 to 20:15:04. Flink joins those overlapping intervals and emits updated context for Redis. If Flink restarts, it can replay those observations from Kafka without calling either model again. [README live architecture](../README.md#live-linear-tv-analyze-each-channel-feed-continuously)
 
 ## How does SSAI work inside a publisher?
 

@@ -414,23 +414,23 @@ Assume publishers control both their own SSAI services and video players. We cou
 ### VOD: Analyze once, serve many viewers
 
 ```mermaid
-%%{init: {"flowchart": {"wrappingWidth": 180}}}%%
+%%{init: {"flowchart": {"wrappingWidth": 200}}}%%
 flowchart TD
-    classDef wide width:180px;
-    P["Publisher video"] --> S["Amazon S3:<br/>source video"]
+    classDef wide width:200px;
+    P["Publisher video"] --> S["Amazon S3 source video"]
     S --> Q["EventBridge/SQS:<br/>durable jobs"]
     Q --> W["Step Functions:<br/>analysis workflow"]
-    W --> CPU["CPU jobs:<br/>probe, shots, frames"]
-    W --> G["AWS Batch GPU jobs:<br/>speech/vision"]
+    W --> CPU["AWS Batch CPU jobs:<br/>probe, shots, frames(ECS)"]
+    W --> G["AWS Batch GPU jobs:<br/>speech/vision (ECS)"]
     CPU --> G
     G --> V["Validation/publishing"]
     V --> D["PostgreSQL:<br/>scene metadata"]
     D --> R["Redis: active<br/>scene context"]
-    R --> A["Go ad decisioning<br/>service"]
+    R --> A["Go ad decisioning"]
     A -->|bid request| B["SSP/DSP demand"]
     B -->|bid response| A
 
-    ORIGIN["Publisher VOD<br/>origin: HLS"] --> SSAI["Publisher SSAI<br/>service"]
+    ORIGIN["Publisher VOD origin: HLS"] --> SSAI["Publisher SSAI service"]
     SSAI -->|video request| A
     A -->|video response| SSAI
     SSAI -->|stitched manifest| PLAYER["Publisher player:<br/>contextual overlay"]
@@ -455,7 +455,9 @@ flowchart TD
 
 **[AWS Step Functions](https://aws.amazon.com/step-functions/)** coordinate probe, shot detection, frame extraction, transcription, multimodal analysis, validation, and publishing. Each stage writes a versioned artifact to S3 and can be retried independently.
 
-Use CPU workers for probing, [FFmpeg](https://www.ffmpeg.org/about.html), shot detection, and frame extraction. Use **[AWS Batch](https://aws.amazon.com/batch/) GPU compute environments** for offline transcription and vision jobs; Batch is a simpler starting point than operating Kubernetes GPU pools. Compare managed model APIs such as **[Amazon Bedrock](https://aws.amazon.com/bedrock/)** or **[SageMaker asynchronous inference](https://aws.amazon.com/sagemaker/ai/)** against self-hosted open-weight models. Move to **[Amazon EKS](https://aws.amazon.com/eks/)** with NVIDIA GPU nodes only when sustained utilization, custom scheduling, or model-serving requirements justify its operational cost.
+Use **[AWS Batch](https://docs.aws.amazon.com/batch/latest/userguide/what-is-batch.html)** to schedule finite ECS tasks on EC2. CPU jobs use [FFmpeg](https://www.ffmpeg.org/about.html) for probing, shot detection, and frame extraction. GPU jobs run offline transcription and vision inference. Each task exits after writing its results.
+
+Compare managed model APIs such as **[Amazon Bedrock](https://aws.amazon.com/bedrock/)** or **[SageMaker asynchronous inference](https://aws.amazon.com/sagemaker/ai/)** against self-hosted open-weight models. Move to **[Amazon EKS](https://aws.amazon.com/eks/)** with NVIDIA GPU nodes only when sustained utilization, custom scheduling, or model-serving requirements justify its operational cost.
 
 **Storage and serving.** Keep source video, frames, transcripts, evidence, and immutable annotation manifests in **Amazon S3**. Store searchable metadata, model versions, review state, and publication status in **[Amazon Aurora](https://aws.amazon.com/rds/aurora/) PostgreSQL**; use [pgvector](https://cloud.google.com/discover/what-is-pgvector) or [OpenSearch](https://opensearch.org/faq/) only if semantic search is required. Keep frequently requested live context and short-lived decision caches in **[Amazon ElastiCache](https://aws.amazon.com/elasticache/) for Redis**. Run stateless Go API instances behind a load balancer and scale them independently of analysis workers.
 
@@ -473,10 +475,14 @@ For both requests, the Go decisioning service looks up precomputed scene context
 %%{init: {"flowchart": {"wrappingWidth": 180}}}%%
 flowchart TD
     classDef wide width:180px;
-    L["Publisher live<br/>channel feed: HLS"] --> INGEST["Poll playlist and fetch<br/>new .ts segments"]
-    INGEST --> DECODE["Decode segments and<br/>map media timestamps"]
-    DECODE -->|audio windows| ASR["Speech-to-text"]
-    DECODE -->|sampled frames| VISION["Vision inference"]
+    subgraph LIVE_INGEST["One ECS ingest service (CPU)"]
+        INGEST["Poll playlist and fetch<br/>.ts segments"]
+        DECODE["Decode segments and<br/>map media timestamps"]
+    end
+    L["Publisher live<br/>channel feed: HLS"] --> INGEST
+    INGEST --> DECODE
+    DECODE -->|audio windows| ASR["Speech-to-text:<br/>ECS service (GPU)"]
+    DECODE -->|sampled frames| VISION["Vision inference:<br/>ECS service (GPU)"]
     ASR --> K["Kafka: timestamped<br/>observations"]
     VISION --> K
     K --> F["Flink: align/aggregate"]
@@ -506,7 +512,9 @@ flowchart TD
     linkStyle 15,16 stroke:#1d4ed8
 ```
 
-**Ingest and inference.** Follow the channel’s HLS playlist, extract timestamped frames and audio with FFmpeg, and run speech and vision inference in parallel over short windows. Each branch publishes its observations to Kafka as they’re ready. Flink aligns the observations into scene context, and Redis serves that context to the Go decisioning service.
+**Ingest and inference.** In this proposed AWS deployment, long-running Amazon ECS tasks on EC2 poll each channel and use FFmpeg on CPU to decode segments and map timestamps to source content time. The same ingest service handles both CPU boxes. It sends audio and sampled frames in parallel to separate ECS services on GPU-backed EC2 instances. Each service keeps its model loaded across requests and scales independently. Benchmark a smaller CPU speech model if it can meet the latency target. [AWS ECS GPU task definitions](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/ecs-gpu.html)
+
+The inference branches return their observations to the ingest task, which publishes each result to Kafka as it arrives. The diagram shows that data flow. If vision times out, the ingest task can still publish ready speech observations and record the missing vision result. Flink consumes completed observations from Kafka, aligns them by feed and source time, and writes recent context to Redis. A Flink replay reuses those observations without running the models again.
 
 | Analysis step | Sample input → output | Why it’s there |
 |---|---|---|
@@ -517,7 +525,7 @@ flowchart TD
 
 **Timing and decisions.** At larger scale, Kafka observations are keyed by channel. Flink handles late or out-of-order observations and can combine the transcript and visual evidence into a cooking scene interval. Redis keeps current and recent scene context with a short expiration so both publisher integrations can reuse it. The boxes show processing steps. For an initial deployment, one worker can handle several steps and publish context directly to Redis.
 
-Live analysis runs continuously on a rolling feed and has a deadline for when context is useful. VOD can process a complete asset, retry slower stages, and publish the finished annotations before anyone presses play. [VOD analysis design](#vod-analyze-once-serve-many-viewers)
+Live analysis keeps workers ready for the next segment and gives each inference request a deadline. VOD uses Step Functions and AWS Batch to process a complete asset, retry slower stages, and publish the finished annotations before anyone presses play. [VOD analysis design](#vod-analyze-once-serve-many-viewers)
 
 The publisher’s player SDK requests contextual overlay opportunities and ad decisions from the Go decisioning service using the channel ID and the relevant timestamp on the viewer’s playback timeline. It renders the selected overlay at the intended content time. The publisher’s SSAI service also requests video ads from the Go decisioning service for SCTE-35 ad breaks, identifies each break by its position on the channel timeline, and stitches selected ads into the HLS manifest it serves to the publisher’s player. For both paths, the Go decisioning service retrieves the context for the requested content time and selects eligible demand.
 
