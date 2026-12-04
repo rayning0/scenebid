@@ -82,7 +82,7 @@ Rehearsal guide for Jan’s interview. The [SceneBid README](../README.md) docum
     - [How do I make measurement reliable under retries and late events?](#how-do-i-make-measurement-reliable-under-retries-and-late-events)
     - [What should I monitor in production?](#what-should-i-monitor-in-production)
   - **Resilience, privacy, and rollout**
-    - [How do I size a synchronized break and survive a regional failure?](#how-do-i-size-a-synchronized-break-and-survive-a-regional-failure)
+    - [How do I handle Super Bowl traffic and failures?](#how-do-i-handle-super-bowl-traffic-and-failures)
     - [How do I isolate publishers and protect viewer data?](#how-do-i-isolate-publishers-and-protect-viewer-data)
     - [How do I prove contextual targeting improves results safely?](#how-do-i-prove-contextual-targeting-improves-results-safely)
 - **Scaling and failure deep dives**
@@ -1523,7 +1523,7 @@ These are illustrative planning assumptions. Assume one request per opportunity 
 
 Poll one lower-resolution variant per channel, for example 640×360, twice per minute. A one-minute playlist holds about ten segments. Each steady-state poll discovers about five new ones, which explains the gap between ~330 manifest reads and ~1,700 new segments per second. At an illustrative 500 kbps per variant, ingest bandwidth is about 5 Gbps before overhead and retries. Lower resolution can reduce transfer and decode work. Measure inference savings too, since some models normalize input resolution internally.
 
-The 250 ms timeout covers the decision call. The publisher needs separate time for media readiness and stitching. Estimate measurement traffic independently from decision QPS. [Live polling cadence](#how-often-should-i-analyze-the-live-hls-feed) · [Sports burst and failover](#how-do-i-size-a-synchronized-break-and-survive-a-regional-failure) · [README capacity and tradeoffs](../README.md#capacity-and-tradeoffs)
+The 250 ms timeout covers the decision call. The publisher needs separate time for media readiness and stitching. Estimate measurement traffic independently from decision QPS. [Live polling cadence](#how-often-should-i-analyze-the-live-hls-feed) · [Sports burst and failover](#how-do-i-handle-super-bowl-traffic-and-failures) · [README capacity and tradeoffs](../README.md#capacity-and-tradeoffs)
 
 ## How do I scale live channel analysis?
 
@@ -1567,17 +1567,19 @@ You can scale ingest workers by assigning channels across instances.
 
 ### What runs the live inference worker pool?
 
-> “I’d run three long-lived ECS services on EC2. CPU tasks poll and decode the feed. Two independently scaled GPU services handle speech and vision. The CPU worker calls both services in parallel, and Kafka carries their completed observations to Flink.”
+> “I keep three services running. One fetches and decodes the video on CPUs. The other two keep the speech and vision models loaded on GPUs.”
 
-| Live box | Proposed deployment | Example input → output |
+Take a six-second segment where a chef adds pasta to a pan:
+
+| Service | What goes in | What comes out |
 |---|---|---|
-| Decode segments and map media timestamps | FFmpeg and timestamp-mapping code in the feed ingest service on CPU EC2 instances. One task can own multiple feeds. | `cook1/e9/segment_104.ts` and its playlist time anchor → six seconds of PCM audio and three sampled frames with source timestamps. |
-| Speech-to-text | A separate ECS service on GPU EC2 instances, with a warm Whisper model in each task. Benchmark a smaller CPU model before committing to GPU speech. | Timestamped PCM → “Add the pasta to the pan,” with its source start and end times. |
-| Vision inference | Another ECS service on GPU EC2 instances, with a warm vision model in each task. | Three source-timestamped frames or a montage → observations such as pasta and cookware with supporting frame times. |
+| **Ingest, one ECS service on CPU** | An HLS playlist and `segment_104.ts` | FFmpeg extracts six seconds of audio and three frames. The ingest code labels them with their source content times. |
+| **Speech-to-text, one ECS service on GPU** | The timestamped audio | “Add the pasta to the pan,” with start and end times. |
+| **Vision, a separate ECS service on GPU** | The three timestamped frames | “Frying pan, pasta, stovetop,” with the times where they were visible. |
 
-The ingest task sends two internal RPCs with the same segment identity and a deadline. It publishes each successful result to Kafka as it arrives using a stable observation ID. If speech completes and vision times out, publish speech, record the missing vision result, and advance to the next segment. Retry only while the result can still arrive in time. Bound the number of outstanding requests so a slow model cannot fill the ingest task’s memory or delay newer segments indefinitely.
+ECS keeps copies of each service running. The ingest service sends both requests at once and publishes each finished result to Kafka. If vision times out, it can still publish the transcript and mark vision as missing. Flink combines the results after Kafka.
 
-Keep a minimum number of warm tasks and GPU instances. Scale each model separately using sustained queue age, deadline misses, and measured capacity per replica. For example, when vision requests start waiting while speech remains current, add vision replicas and, if needed, GPU instances to place them on. ECS runs and replaces the containers. The application handles feed assignment, request deadlines, and inference results. Step Functions and AWS Batch remain the VOD path for tracking and retrying finite asset jobs. [AWS ECS GPU task definitions](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/ecs-gpu.html)
+If vision falls behind while speech is on time, add vision workers alone. If a smaller speech model meets the deadline on CPU, use it there. For VOD, Step Functions and AWS Batch start jobs for an asset or chunk and track them through completion. [AWS ECS GPU task definitions](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/ecs-gpu.html)
 
 ### Context aggregation
 
@@ -1682,21 +1684,46 @@ If the viewer changes channels at 8.2 seconds, the 7.5-second milestone can alre
 
 ## What if the selected creative cannot be stitched?
 
-> “I track media readiness independently from ad selection. If the creative cannot play across the publisher’s required renditions by the cutoff, SSAI uses its ready fallback and keeps the break playable.”
+> “I’d give SSAI a cutoff for checking the ad media. If it can’t play by then, use a ready backup and keep the stream moving.”
 
-For example, a 30-second cookware creative is eligible in the auction but its packaged audio or a required video rendition is missing. Cache ready renditions by creative version and packaging profile, validate duration and segment availability, and exercise transitions during rendition switches on representative devices. If a VAST wrapper fails, media preparation runs late, or the duration differs from the bid, log the reason against the creative and decision. Keep creative fetch failures and stitching errors visible separately from demand no-bids. [README VAST example](../README.md#vast-response)
+A **creative** is the ad itself. Say a cookware ad wins a 30-second slot, but its video URL returns 404 or it lacks an audio track the publisher requires.
+
+1. **Check before publishing the playlist.** Resolve the VAST response, which describes the ad and points to its media. Check that the files are reachable, fit the slot, and are available in the formats the player needs.
+2. **Use a ready replacement.** If there’s time, take the next eligible, compatible ad. If there isn’t, publisher SSAI can use a prepared house ad, a slate (a filler clip), or the original break content, depending on its policy.
+3. **Record the reason.** Log “ad won, media missing” against the creative and decision IDs. That explains why a winning ad never played. [README VAST example](../README.md#vast-response)
 
 ## How do I meet the SSAI deadline during a traffic spike?
 
-Work backward from **when SSAI must publish the manifest**. If it gives Go 150 ms, an illustrative budget is 20 ms for context and eligibility, 90 ms for eligible demand, 20 ms for selection and serialization, and 20 ms of margin. Fetch ready context from Redis. Bound parallel demand calls by a common cutoff and return eligible results available at that cutoff. Keep enough time on the publisher side for creative readiness and stitching.
+> “Start with when the publisher needs the stitched playlist. Give our ad decision its own cutoff and leave the publisher enough time to prepare the ad or choose a fallback.”
 
-Cache shared scene context by feed/asset, time and version. Keep session decisions scoped to publisher policy and permitted identity. Use the same decision for safe retries to the same break/session when valid. Watch p99 latency, deadline misses, late context and fill rate separately. A missed deadline should leave the publisher with a playable break.
+Suppose SSAI gives our Go service **150 ms**. Here’s one possible budget:
+
+| Time | What happens |
+|---|---|
+| First 20 ms | Read already-computed scene context from Redis and apply the basic ad rules. |
+| Next 90 ms | Ask eligible demand partners in parallel. Stop waiting at the same cutoff for all of them. |
+| Next 20 ms | Check the bids that arrived and prepare the response. |
+| Last 20 ms | Leave room for normal variation and return the result. |
+
+- If one partner responds at 70 ms and another misses the cutoff, use the eligible bid that arrived if the auction rules allow it.
+- If 1,000 callers on one server need the same scene, share one Redis read. Apply viewer and campaign rules to each request as needed.
+- If no eligible ad arrives in time, return **no-fill**. That tells SSAI to use its own fallback, such as slate. If SSAI retries the same break for the same session, use the same request ID so the retry can reuse a valid decision. [Super Bowl failure scenarios](#how-do-i-handle-super-bowl-traffic-and-failures)
 
 ## How do I select a programmatic ad under a deadline?
 
-After context lookup, filter by format, placement, duration, safety, and publisher rules. If the scene is cookware and the break has a 15-second opening, a 30-second bid cannot fill that opening. Send the eligible placement to demand with a bounded deadline. Score eligible bids under the integration’s pricing and policy rules, then select the pod subject to duration and separation constraints. For an overlay, verify creative eligibility against the player’s supported render format and content window.
+> “I’d check which ads can actually run, then choose among the eligible bids we received before the cutoff.”
 
-Budget is a spend ceiling. Pacing controls the rate of spend through a period. Frequency caps control repeated exposure for an eligible identity. Demand partners may apply those rules before returning bids. If Kontext also owns a cap, claim or update it atomically for the applicable viewer and campaign, with retry semantics and measurement reconciliation defined by policy. If no permitted stable identity is available, use contextual targeting and the publisher’s agreed fallback policy. [CTV bid flow and payloads](../README.md#openrtb-bid-flow-for-ctv)
+Suppose there is one **15-second** opening after a cooking scene. These bids are illustrative. **CPM** is the price per thousand impressions.
+
+| Bid | What I’d do |
+|---|---|
+| 30-second cookware ad at $20 CPM | Reject it. The ad is too long. |
+| 15-second cookware ad at $16 CPM | Keep it if it passes the publisher’s rules and arrives on time. |
+| 15-second ad at $22 CPM that arrives after the cutoff | Leave it out of this decision. SSAI already needs its answer. |
+
+The auction follows the agreed price floors, deal priorities, safety rules, and restrictions on competing advertisers in the same break. If the request is for an overlay, also check that the player supports the creative’s format and that it can still appear during the scene.
+
+The buying platform often checks the campaign’s **budget** (total spend limit), **pacing** (how quickly it should spend), and **frequency cap** (how often a viewer can see the ad). For example, if our service owns a three-impression cap and the viewer has already seen the ad three times, pass on it. Enforce a cap we own with a retry-safe, atomic check and reservation, then reconcile it with playback. If the viewer can’t be identified under the privacy rules, use the agreed contextual-only or no-fill policy. [README CTV bid flow](../README.md#openrtb-bid-flow-for-ctv)
 
 ## How do you identify the scene associated with the ad break?
 
@@ -1958,21 +1985,26 @@ That is stronger and more precise than saying simply, “We use pixel tracking.�
 
 ## What are weaknesses of server-side pixel tracking and how do we prevent fraud and other problems?
 
-> “The player reports playback milestones to SSAI, and SSAI sends the beacons. I’d authenticate each event, bind it to the ad instance we actually selected, and count retries once. That protects the reporting path. To detect fake viewing, I’d also compare playback signals with delivery records and filter suspicious traffic before billing.”
+> “In our design, the player tells SSAI when it reaches an ad milestone. SSAI sends the tracking request. I’d check that the event belongs to the session, count it once, and investigate suspicious playback before billing.”
 
-- **Playback evidence has limits.** A segment request can fire early when a player buffers. In the player-triggered flow, report milestones when the playhead reaches them during playback. Even a valid player event has limited evidence about whether a person saw the ad. Keep segment delivery, reported playback, and measured viewability as separate signals. [LtvAdx on tracking modes](https://www.ltvadx.com/blog/ssai-ad-tracking-server-side-vs-client-side-beacons)
-- **Authenticate and scope each event.** In the player-to-SSAI flow, verify a short-lived signed tracking token and confirm the ad instance belongs to that session. Validate the reported milestone against the stored ad decision. Where a tracking receiver supports signed beacon URLs, validate the signature and expiry before counting the event and reject missing or altered signatures. In a segment-triggered design, also sign ad segment URLs and verify that the segment belongs to the session’s stitched plan before it can trigger a beacon. [LtvAdx on beacon and segment signing](https://www.ltvadx.com/blog/ssai-ad-tracking-server-side-vs-client-side-beacons)
-- **Make counting idempotent.** Use a stable identity such as `session_id + ad_instance_id + event_type` for a once-per-ad milestone. For example, three retries of the midpoint for slot 2 count once. The same creative appearing later gets its own ad-instance ID. Give each billable milestone one authoritative trigger, so a segment fetch and a player API call cannot each generate a billable impression. Track outbound attempts per event and destination, and reconcile ambiguous timeouts with the receiver where possible. [LtvAdx on deduplication and event ownership](https://www.ltvadx.com/blog/ssai-ad-tracking-server-side-vs-client-side-beacons)
-- **Filter invalid traffic (IVT).** A valid signature establishes authenticity and scope for the signed fields. A compromised player or dishonest stitcher can still claim fake playback. Trust forwarded device and app details only from vetted, authenticated partners. Check for impossible progress, bursts of near-identical sessions, or high completion counts without corresponding playback activity. Investigate anomalies across publisher, app, and device, and exclude confirmed invalid traffic from billing. Treat anomalies as signals to corroborate because buffering, clock skew, and late events can also cause mismatches. [LtvAdx on CTV fraud and IVT detection](https://www.ltvadx.com/blog/ctv-ad-fraud-ssai-ivt-detection)
-- **Reconcile gaps and failures.** Join the ad decision, stitched instance, player milestone, and beacon delivery outcome. The player may go offline and the measurement endpoint may time out, so distinguish events never observed from events observed but undelivered. A selected ad or auction win is a separate record from a playback milestone. Keep provisional counts and reconcile delivery before settlement. [LtvAdx on the ad-serving lifecycle](https://www.ltvadx.com/blog/how-ctv-ad-serving-works-end-to-end) · [Retries and late events](#how-do-i-make-measurement-reliable-under-retries-and-late-events)
+A **beacon** or **pixel** here is an HTTP request that reports an event such as ad start or completion.
+
+| What can go wrong? | Example and response |
+|---|---|
+| **Buffering can look like viewing.** | A player downloads a whole 30-second ad but the viewer leaves at 8 seconds. A download-based tracker could report completion. Our player reports from its playback clock, so it should report only milestones reached. Even a player event cannot tell us whether someone paid attention. |
+| **One event can arrive twice.** | If the player retries the midpoint report three times, count it once using session, ad occurrence, and event type. If the same ad runs later, it gets a new occurrence ID. Assign one source to each billable milestone. |
+| **Someone can send a fake event.** | Reject an expired or altered tracking token and check that the ad occurrence was in that viewer’s session. If we use signed beacon URLs, the receiver checks the signature before counting. In a download-based design, also verify that the signed segment URL belongs to the session. |
+| **A real event can fail to reach a partner.** | If SSAI records a completion but the partner times out, record the two facts separately. Check the receiver’s retry and duplicate rules before resending. Compare both sides before settling disputed counts. |
+
+Valid credentials can still be used to report fake playback. For example, hundreds of completions with no matching sessions deserve a closer look. Check the playback and delivery records before deciding whether the traffic is invalid. [Tracking modes and duplicate events](https://www.ltvadx.com/blog/ssai-ad-tracking-server-side-vs-client-side-beacons) · [Retries and late events](#how-do-i-make-measurement-reliable-under-retries-and-late-events)
 
 ### How do we detect SSAI spoofing?
 
-> “I check who is authorized to sell the app’s inventory, who sent the request, and whether the claimed playback lines up with real session activity. An authorized seller can still send fabricated impressions.”
+> “If a server claims it ran ads in a TV app, I check three things. Can it sell that app’s ads? Do I know who sent the request? Does the playback evidence match?”
 
-1. **Check the seller chain at bid time.** Resolve the claimed CTV app ID through its app-store listing. Use the listed developer domain to find `app-ads.txt`, which lists the advertising systems and seller account IDs authorized to sell that app’s inventory. Read the bid request’s OpenRTB SupplyChain object (`schain`) to see the declared sellers and resellers on this transaction. For each node, look up its seller ID in the corresponding advertising system’s `sellers.json` and check that the seller identity and role agree with the declared path and the app’s applicable authorizations. For example, if the app authorizes account `123` on an exchange and the request claims account `999`, flag the mismatch unless there is a valid authorized resale path. [IAB Tech Lab CTV Programmatic Guide](https://iabtechlab.com/standards/advanced-tv/ctv-programmatic-guide/)
-2. **Authenticate the stitcher and check the claims.** Require authenticated partner connections or signed requests where supported. Compare the sender’s network with known partner infrastructure as an additional signal. Cross-check the claimed app and device against the integration’s expected traffic. Accept forwarded device data only from vetted partners. An SSAI server can legitimately sit in a data center, so treat an unfamiliar network as a reason to investigate alongside other signals. [LtvAdx on SSAI spoofing and invalid traffic](https://www.ltvadx.com/blog/ctv-ad-fraud-ssai-ivt-detection)
-3. **Correlate the beacon to playback.** Use shared identifiers where available to join the decision, ad instance, authenticated player milestone, and beacon. On the publisher side, compare those records with independent delivery or playback telemetry. A burst of completion beacons with no matching sessions, or many sessions reporting identical milestone timing, warrants investigation. On the buyer side, use agreed publisher logs or independent verification where available. Hold suspicious counts for reconciliation before billing. Seller authorization verifies the commercial relationship. Corroborating playback evidence addresses the claimed impression. [LtvAdx on detecting fabricated SSAI delivery](https://www.ltvadx.com/blog/ctv-ad-fraud-ssai-ivt-detection)
+1. **Check who can sell the ad space.** Look up the app’s developer domain through the app store. Its `app-ads.txt` lists authorized seller accounts. The bid request’s `schain` field lists the sellers and resellers involved. Each ad platform’s `sellers.json` says who is behind its account IDs. For example, if a request uses account 999 but the app authorizes only account 123 on that exchange, look for an authorized resale path before accepting the request. [IAB Tech Lab CTV guide](https://iabtechlab.com/standards/advanced-tv/ctv-programmatic-guide/)
+2. **Check the sender.** Verify the publisher’s or partner’s credentials or request signature. Accept forwarded app and device details only from approved partners. A data-center IP can be normal for SSAI. An unfamiliar sender claiming a known app is a reason to investigate.
+3. **Check the playback claim.** Suppose a partner reports 500 completions but the publisher can match only 200 to ad instances and playback sessions. Compare the source records, allow for delayed reports, and hold the disputed counts for review. An authorized seller account confirms who may sell the ad space. It takes playback evidence to support an individual impression. [LtvAdx on SSAI spoofing](https://www.ltvadx.com/blog/ctv-ad-fraud-ssai-ivt-detection)
 
 ## How do I make measurement reliable under retries and late events?
 
@@ -2095,29 +2127,44 @@ For each request, we might record:
 
 ---
 
-## How do I size a synchronized break and survive a regional failure?
+## How do I handle Super Bowl traffic and failures?
 
-> “I size serving for the burst at a popular break and share the work that is common to its viewers. If a region or dependency fails, I preserve the publisher’s deadline and let playback use its fallback.”
+> “I’d size for the rush at a single commercial break, find each service’s limit before kickoff, and make sure the publisher can keep playing when an ad call fails.”
 
-At a Super Bowl scenario with **15M peak concurrent viewers**, model how many unique decision calls the publisher actually makes. If all 15M require a decision within 30 seconds, the break alone averages **500K requests/s**. Over six seconds it averages **2.5M requests/s**, before retries and background traffic. These are burst scenarios. The 30-second option assumes enough advance notice and a valid decision window.
+### How big is the rush?
 
-Before kickoff, reserve regional API and partner capacity, prewarm shared context and creative readiness with the publisher, and rehearse a break plus a regional failure. Where cue lead time permits, prefetch and stagger requests under publisher control. Reuse eligible decisions only within their allowed scope. If 1,000 requests on one API instance need the same sports scene at once, make one Redis read and let those requests share it. Cache the scene briefly on API instances across the region. Each request still evaluates its own ad eligibility. Reserve headroom for other publishers, enforce concurrency limits, and return a deadline-safe fallback when demand saturates. The publisher owns the video stream and SSAI fallback. One or two hot sports channels may dominate serving and measurement traffic while each still needs only one analysis feed.
+Suppose **15 million viewers** each need a decision for one break. Spread over **30 seconds**, that’s **500,000 requests per second**. Squeezed into **6 seconds**, it’s **2.5 million per second**, plus normal traffic and retries. These are planning examples. Ask the publisher how many separate calls it actually makes and how much warning it gets before a break.
 
-For regional recovery, define the freshness and replay window from the product’s availability target. Replicate or rebuild shared context in a warm region, keep publisher policies versioned, and carry the same request identity to avoid a second auction on retry where the contract supports it. If frequency-cap or budget state cannot be safely read or updated, use only publisher-approved options that do not require that state, or return no-fill. Exercise the failover with a load test and confirm playback continues when both decision paths are unavailable.
+Load-test that arrival pattern with the publisher and the ad partners. When the cue arrives early enough, start some requests ahead of the break. Prepare backup ads and slate before kickoff. For the same shared football scene, hundreds of calls on one API instance can use one Redis read. Each viewer’s ad rules still apply.
+
+### What breaks and what do I do?
+
+| What I see | What I’d do |
+|---|---|
+| **SSAI gets HTTP 429** | A service is saying “too many requests.” Find the endpoint returning it. If our decision API is rejecting calls, check per-publisher limits and tested capacity. If a demand partner is rejecting calls, reduce traffic to that partner and use other eligible demand only if there’s time. Adding our servers won’t raise a partner’s quota. |
+| **The next 429 comes during the break** | Avoid an immediate retry from every session. Honor `Retry-After` if present and retry only if there’s time left, with randomized delays and the same request ID. Otherwise return or treat the result as no-fill. SSAI uses the prepared fallback. |
+| **Our API slows down or Redis fails** | Stop waiting once the deadline is close. Use still-valid cached scene context if available. If the required state is missing, return no-fill or the agreed generic result. Give other publishers their own request limits so the game cannot consume every worker. |
+| **Ads win but the media is unavailable** | Publisher SSAI fills with ready house ads, slate, or original break content under its policy. Keep that fallback available before the first ad call. |
+| **An entire AWS region is unavailable** | A *region* is a geographic group of data centers, such as US East. If our decision service in US East is unreachable, route to a prepared second region with current rules and usable context. Carry the original request ID. If required budget or viewer-cap state is unavailable, use only eligible fallback options or no-fill. The publisher owns playback continuity if both decision endpoints are down. |
+
+In the interview, I’d ask where the **429** happened first. The fix for a quota on the SSAI service itself differs from the fix for a quota on something it calls. If the SSAI endpoint itself is rejecting playlist requests, the publisher needs capacity or a playable fallback at that layer too. An ad decision fallback alone cannot return a playlist to a player.
 
 ## How do I isolate publishers and protect viewer data?
 
-> “I authenticate each publisher, scope every read and write to its inventory, and use only the viewer signals allowed for that placement. I can still serve from contextual signals when audience targeting is unavailable.”
+> “If publisher A signs in, its requests can read or change only publisher A’s data. I send each ad partner only the fields the publisher has agreed to share.”
 
-For example, publisher `p1` can ask for `cook1/e9` under its own credentials. Derive tenant identity from authentication, include it in context, decision, and event keys, and authorize access to stored evidence and configuration. Build a partner-specific field allowlist for outgoing bids. Keep raw viewer identifiers and transcripts out of decision logs, use an opaque permitted identifier only if the agreed cap requires it, and apply retention to stored media, evidence, and events. Define a contextual-only or no-fill path explicitly for each publisher.
+- **Keep accounts separate.** Suppose publisher A and B both use channel ID `cook1`. Store context under the publisher’s account as well as the channel ID. If A sends B’s account ID in a request, use the account from A’s credentials and reject attempts to access B’s data.
+- **Share the minimum.** A cookware bid can include a cooking category and a 15-second slot. If the publisher permits a viewer identifier for frequency caps, use a publisher-scoped ID and share it only where allowed. Otherwise use scene context alone or return no-fill under the agreement.
+- **Keep sensitive data out of routine logs.** Log the decision ID and a reason such as “ad too long.” Restrict access to stored media and transcripts and delete them after the agreed retention period.
 
 ## How do I prove contextual targeting improves results safely?
 
-> “First I test whether we found the right scene and applied safety rules. Then I compare contextual targeting against the publisher’s current approach on real playback and revenue.”
+> “First I check that the system understands the scene and its timing. Then I try it on a small group of viewers and compare it with what the publisher already does.”
 
-Start with human-labeled scenes covering fast cuts, weak audio, inaccurate timestamps, and unsafe adjacency. Measure category accuracy, unsafe misses, alignment errors, and how often context is ready before serving. For example, verify that a cookware match belongs to the pasta segment and does not bleed into the following scene. Keep the model version and evidence for review. Shadow-score a new model or policy and compare changes in eligibility before it can affect playback.
-
-For a limited rollout, assign eligible sessions consistently to contextual targeting or the publisher’s existing baseline. Keep demand access and slot constraints comparable, and monitor rendered overlay engagement or revenue per eligible opportunity alongside fill, deadline misses, playback disruption, and safety incidents. For example, if the rollout’s deadline miss rate goes above an agreed 1% limit, switch those sessions back to the previous model or policy and compare the timeout traces.
+1. **Test with known answers.** Get people to label scenes. A reviewer marks cookware from 20:15:00 to 20:15:06, then marks a scene change. If the system keeps recommending cookware after the cut or misses unsafe content, inspect the frames, transcript, and timestamps.
+2. **Try the model without showing its ads.** Run the old and new logic on the same requests and compare what each would select. Check how often the new context is ready before the deadline and whether safety exclusions still work.
+3. **Give a small group the new experience.** For example, pick 5% of eligible sessions for contextual targeting and compare them with a comparable group using the existing rules. Keep ad slots and access to demand comparable. Measure revenue per opportunity, how often an ad fills, and viewer or safety problems.
+4. **Agree when to roll back.** If the deadline miss rate crosses an agreed 1% limit or a serious safety problem shows up, restore the old behavior and inspect the affected decisions. These numbers are interview examples.
 
 ## How do I handle failures and retries across the live and VOD pipelines?
 
@@ -2180,34 +2227,41 @@ For a viewer at source time `20:15:04Z`, find the latest start at or before that
 
 ## How do I recover with seven days of Kafka retention?
 
-> “Kafka gives me a bounded replay window. I store Flink checkpoints outside Kafka, make sinks safe to replay, and archive the records I need beyond seven days.”
+> “Kafka keeps the last seven days of records in this design. After a short outage, restart where we left off. If Kafka has already deleted the records we need, recover them from an archive, if we saved them.”
 
-- **Broker failure.** An illustrative multi-AZ setup uses three replicas, `min.insync.replicas=2`, and idempotent producers with `acks=all`. If the cluster cannot accept writes, retry with backoff. For billable events, acknowledge only after Kafka confirms the write or a separate durable store has saved it for later delivery. For example, if Kafka is down, save event `evt9` in that store and publish it when Kafka recovers. Keep `evt9` unchanged so a retry counts once. For expired live inference, record and surface gaps. [Apache Kafka replication and retention](https://kafka.apache.org/43/design/design/)
-- **Processor or sink failure.** For example, checkpoint Flink to durable object storage every 30 seconds, then restore source offsets and keyed state after a crash. Keep the context sink idempotent by interval and revision, and reporting writes idempotent by aggregate key and version. Buffer through Kafka on sink outages within retention. Monitor oldest unread offset age, archive lag, storage limits, and time to catch up. Seven-day retention applies even while consumers are down, and size-based limits must support the target. [Apache Flink checkpointing](https://nightlies.apache.org/flink/flink-docs-stable/docs/dev/datastream/fault-tolerance/checkpointing/)
-- **Long or regional outage.** Archive required raw measurement events and selected observations to durable object storage, with event IDs and completeness manifests by source partition and offset range. Recover older ranges from the archive and bridge to Kafka at a known boundary. Replicate critical archives or outboxes across regions if the RPO requires it. A Kafka-to-S3 consumer cannot recover records that never reached Kafka, so buffer critical inputs durably upstream during broker unavailability. If the source media also expired and no copy exists, record the loss rather than promising replay. Store source media only where rights and recovery needs justify it.
+| Failure | What happens next |
+|---|---|
+| **One Kafka server goes down** | Keep three copies of each partition across zones in the example setup. Require at least two in-sync copies for producer writes. If Kafka cannot accept a billable playback event, save it to another durable store before acknowledging it. Publish it later with the same event ID. [Kafka replication](https://kafka.apache.org/43/design/design/) |
+| **Flink is down for two hours** | Restore its checkpoint, a saved copy of its working state and Kafka read positions. Read the missed records. If Flink writes the same scene version twice during recovery, Redis keeps one copy. For example, save checkpoints in object storage every 30 seconds. [Flink checkpointing](https://nightlies.apache.org/flink/flink-docs-stable/docs/dev/datastream/fault-tolerance/checkpointing/) |
+| **A consumer falls eight days behind** | Some input may have expired. Rebuild the missing range from archived events in S3, then continue from a known Kafka position. Track which partitions and positions made it into the archive so you can spot gaps. |
+| **Nobody saved the original event** | A Kafka-to-S3 archive can only copy what reached Kafka. For important measurement events, protect them before the first publish. For expired live context with no media copy, record the gap and move on. |
+
+Alert on the **age of the oldest unread record** and the time needed to catch up. If a consumer is six days behind and needs two more days to catch up, act before deletion starts.
 
 ## Do live TV and VOD need a load balancer or API gateway?
 
-> “Both share a regional load-balanced decision tier. I add a gateway when partner authentication, quotas, or API management warrant it, and measure that hop against the deadline.”
+> “I’d put a load balancer in front of the Go decision service for both. I’d add a gateway if we need one shared place for partner API rules.”
 
-An illustrative path is `publisher SSAI → regional load balancer → healthy stateless Go instance → decision or no-fill`. An L7 load balancer spreads traffic across zones, terminates TLS where appropriate, and drains failed instances. It can handle routing while the service validates partner credentials. A managed API gateway can add centrally managed authentication, per-tenant throttles, and version routing if its quotas, cost, and added latency work at peak. Avoid retry amplification across layers. Keep event ingestion isolated from decision traffic. VOD uploads go straight to object storage with scoped access and workers consume queues. Live ingest polls publisher origins. Neither media path needs to pass through the decision gateway.
+- **Load balancer.** It chooses a healthy copy of the Go service for each call. Suppose there are three instances and one stops answering. Calls go to the other two. A live break request and a VOD overlay request can use the same decision service.
+- **API gateway.** It can apply rules before a call reaches Go, such as checking a publisher’s credentials, routing API versions, or enforcing a per-publisher limit. For example, partner A might need an agreed limit of 5,000 requests per second. Check the gateway’s own limits and delay under load. The Go service can enforce those rules directly if that’s simpler.
+- **Keep bulk traffic on its own path.** A movie upload goes to S3, the live worker reads the publisher’s HLS feed, and playback events use a separate ingestion path. Those workloads don’t need to compete with ad calls for the same workers.
 
 ## Are these kappa designs and when should I add reconciliation or OLAP?
 
-> “Live context has a kappa-style replay path through Kafka and Flink. VOD analysis is a batch pipeline. I’d separately reconcile billable events from archived raw data, and rerun AI only for sampled evaluation or targeted backfills.”
+> “I’d replay saved records when something goes wrong, check billing counts against raw events, and rerun the AI only when the AI output needs fixing.”
 
-- **Recover streaming state.** Replay durable observations into the same aggregation logic or a shadow output and compare it with the serving view. For example, rerun `p1:cook1:e9` from 20:00 to 20:10 and compare window revisions. Replay existing observations when the aggregation was wrong. Re-run inference on retained media or frames when the model output itself was wrong. Publish repairs with explicit versions after validation.
-- **Reconcile measurement where the stakes justify it.** The Ad Click Aggregator example adds a periodic batch check alongside streaming aggregates. Here, archive qualified inputs and compare finalized counts per publisher, campaign, minute and event type. Start with a scheduled SQL or batch job over S3. Use Spark when data volume or joins warrant it. For example, if the dashboard shows 9,980 starts for campaign C at 20:15 and the archived events yield 10,000 unique valid starts, publish a correction that replaces the count with 10,000. Applying the same correction twice still leaves 10,000. Reconcile decisions, reported playback, accepted beacons and partner campaign delivery at the appropriate grains. A selected ad alone contributes no impression. [Hello Interview Ad Click Aggregator review](https://www.hellointerview.com/learn/courses/system-design/lesson/scaling-writes/review-ad-click-aggregator)
-- **Evaluate model quality separately.** Sample replayable live and VOD assets, compare speech to synchronized caption references and vision to human-labeled frames. Captions can lag or paraphrase. Validate Flink with deterministic replay fixtures and compare persisted intervals and counts against expected results. For example, check whether a pan was labeled at the right time and whether published context stayed within the approved scene. Run this on releases, incidents, and representative samples before funding continuous duplicate AI processing.
-- **Add OLAP when the query workload calls for it.** S3 columnar files and scheduled aggregates can support early reporting. If advertisers need interactive queries over campaign, publisher, creative, and time at high concurrency, load aggregates into an OLAP store such as Redshift. Example input is validated minute-level playback metrics, and output is a campaign completion-rate report. Keep it off the ad decision path.
+- **Live context is kappa-style.** That means one stream-processing path handles new records and can process old records again. If speech and vision had correct timestamps but Flink joined them incorrectly, replay the saved observations through the corrected logic. Compare the output before replacing the affected scene intervals.
+- **VOD analysis is batch processing.** It analyzes a finite asset, then publishes the result. If the vision model missed a pan in one episode, rerun the affected chunks from the saved media. Use human-labeled frames and time-aligned captions to check new model versions on a sample.
+- **Reconciliation means checking and correcting published totals.** Suppose the dashboard shows 9,980 starts for a campaign at 20:15. A daily job reads archived playback events and finds 10,000 distinct valid starts. Replace that minute’s count with 10,000 and save why it changed. Reapplying the correction leaves the same total. This is the extra batch check in the Hello Interview example. It can run without repeating AI analysis. [Ad Click Aggregator review](https://www.hellointerview.com/learn/courses/system-design/lesson/scaling-writes/review-ad-click-aggregator)
+- **OLAP is a database for reporting queries.** For example, a user wants completion rates by channel, creative, and hour across a month. Start with stored summary files and scheduled queries. If advertisers need fast interactive reports at scale, load the summaries into a database such as Redshift. Keep reporting queries off the ad decision service.
 
 ## How do I cut live and VOD inference cost with a temporal montage?
 
-> “I’d sample frames with FFmpeg and try a small time-ordered contact sheet as the first visual input. I’d measure whether it lowers cost at the same quality, and send full frames only for ambiguous or safety-sensitive cases.”
+> “A temporal montage is a contact sheet in time order. I’d try sending one small image to the vision model, then measure whether it saves money and still catches details that matter.”
 
-- **Live.** Decode one low-resolution variant, sample two or three frames per six-second unit, and keep their source timestamps. For example, tile frames at +1, +3 and +5 seconds left to right and ask the model to cite tile numbers for cookware or brand evidence. Build the grid inside the current unit to avoid waiting on the next segment. Use validated captions or voice activity detection where appropriate, and bound batching by how soon context is needed.
-- **VOD and reruns.** Use FFmpeg shot detection and representative frames to build a montage per shot group. Cache results by asset version or content hash, sampling recipe, model, and prompt version. For a rerun of a known episode, map the channel’s source timeline to the exact asset version and reuse its durable annotations. Reanalyze changed edits, unmatched intervals, and live inserts. Expire routine live segments and low-value observations after the useful recovery window.
-- **Measure the tradeoff.** Compare GPU-seconds, visual tokens, cost per video hour, p95 time to ready context, and recall for short appearances, text, logos, and unsafe scenes. Grid downscaling can hide small details, and a larger composite may still use many tokens depending on the model. Preserve tile-to-frame timestamps and escalate uncertain tiles to crop or frame inference. The engineering example applies montages to ad brand recognition. Its savings are a hypothesis to test for program context. [Temporal montage engineering example](https://code.tubitv.com/adrise-brand-intelligence-how-we-use-ai-to-recognize-brands-in-ad-video-bc036aeeabf1)
+- **Live example.** Use FFmpeg to grab frames at 1, 3, and 5 seconds of a segment. Put them in one row. Ask the model which tile shows the pan and map its answer back to the saved timestamp. All three frames come from the same segment, so there’s no need to wait for another one.
+- **VOD example.** Make a grid of representative frames for a scene. Save the result with the asset version, model version, and sampling settings. When the exact same episode airs again, map the channel position to the episode and reuse the analysis. Analyze new edits or live inserts separately.
+- **Check what you might lose.** A small logo may be legible in a full frame and unreadable in a thumbnail. For uncertain or safety-sensitive scenes, send the relevant crop or full frame. Compare the two approaches on cost per hour, time to get a result, and how often they miss logos, short shots, or unsafe content. One combined image can be cheaper, depending on how the model processes its size. [Temporal montage engineering example](https://code.tubitv.com/adrise-brand-intelligence-how-we-use-ai-to-recognize-brands-in-ad-video-bc036aeeabf1)
 
 ## How do I close the interview in sixty seconds?
 
