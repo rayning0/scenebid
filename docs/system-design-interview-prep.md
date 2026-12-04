@@ -89,6 +89,10 @@ Rehearsal guide for Jan’s interview. The [SceneBid README](../README.md) docum
   - **Reliability and serving**
     - [How do I handle failures and retries across the live and VOD pipelines?](#how-do-i-handle-failures-and-retries-across-the-live-and-vod-pipelines)
     - [What keys and partition counts would I use for Kafka, Flink, Redis, and PostgreSQL?](#what-keys-and-partition-counts-would-i-use-for-kafka-flink-redis-and-postgresql)
+      - [What does recent channel context look like in Redis?](#what-does-recent-channel-context-look-like-in-redis)
+      - [How does one ad break use the Redis cache?](#how-does-one-ad-break-use-the-redis-cache)
+      - [How much live video history should Redis keep?](#how-much-live-video-history-should-redis-keep)
+      - [What shard keys should I use and why?](#what-shard-keys-should-i-use-and-why)
     - [How do I recover with seven days of Kafka retention?](#how-do-i-recover-with-seven-days-of-kafka-retention)
     - [Do live TV and VOD need a load balancer or API gateway?](#do-live-tv-and-vod-need-a-load-balancer-or-api-gateway)
   - **Reporting and inference cost**
@@ -225,7 +229,9 @@ The endpoint names and payloads below are illustrative. The publisher owns playb
 | `POST /v1/video-ad-decisions` from publisher SSAI | Content reference, break opportunity, decision | `break=b77, cook1/e9, break_utc=20:15:14Z, duration_s=60` from a mapped SCTE-35 break | `break=b77, pasta42/v3, cue_ms=120000, duration_s=60` from a preset cue | The request includes the deadline and slot constraints. Return a decision ID and an ordered selection in VAST or the agreed format, or no-fill. SSAI stitches ready ads or applies its fallback. |
 | `POST /v1/playback-events` from the agreed publisher integration | Decision, playback event | `event_id=evt9, session=s7, decision=d1, slot=2, type=complete` | Same event contract for a VOD decision | Acknowledge the event and deduplicate by its stable identity. The decision ID joins observed playback to the original selection. |
 
-On live requests, the publisher maps the player position or splice cue to the same source timeline the analysis feed uses. On VOD requests, it maps any stitched playback position back to the exact asset version’s source offset. Scope requests to the authenticated publisher, and use a stable request key for retries of the same session and opportunity while the decision is valid. [Publisher API details](#what-do-the-two-publisher-apis-receive-and-return) · [README live and VOD designs](../README.md#scaling-scenebid-vod-and-live-linear-tv)
+- **Live TV.** A viewer watching the 20:15:04 scene might make the request at 20:25:04. The publisher sends the scene’s source time, 20:15:04, so the lookup finds the cooking scene.
+- **VOD.** If a 30-second inserted ad has already played, a viewer at 12:40 on the stitched timeline may be at 12:10 in the movie. Send the original asset’s 12:10 offset and its version.
+- **Retries and permissions.** Identify the publisher from its credentials. If the same viewer’s request for break `b77` times out, retry with the same request key so the service can reuse a still-valid decision. [Publisher API details](#what-do-the-two-publisher-apis-receive-and-return) · [README live and VOD designs](../README.md#scaling-scenebid-vod-and-live-linear-tv)
 
 ### Sample API requests and responses
 
@@ -1615,7 +1621,7 @@ For example, vision publishes a cookware observation for `cook1/e9` from 20:15:0
 
 > “SSAI polls the channel’s HLS playlist and asks the ad server for VAST when it sees a break. SSAI stitches prepared ads into the viewer’s playlist. The player uses timed metadata and its playback clock to call the SSAI API at each ad milestone. SSAI validates the event and fires the matching VAST beacons.”
 
-The sample IDs, timings, and fallback policy are illustrative.
+Follow one 30-second break on the cooking channel, from the first cue to the midpoint beacon. The APIs, IDs, timings, and fallback policy are illustrative.
 
 ```mermaid
 sequenceDiagram
@@ -1646,34 +1652,180 @@ sequenceDiagram
     loop As playback reaches ad milestones
         P->>S: 7. Call SSAI API with ad instance and playback milestone
         Note over S: Validate and deduplicate the event
-        S->>T: 8. Fire matching ad beacons, showing the ad played
+        S->>T: 8. Send the matching VAST tracking request
     end
     S->>R: 9. Record delivery milestones for reconciliation
 ```
 
-1. **Keep the source playlist current.** The SSAI service regularly downloads each active channel’s rolling HLS media playlists from the origin. For example, it sees the media sequence advance and discovers fresh segment URLs and cue metadata. Share that source view across sessions on the same channel so each viewer’s playlist reload can use the latest available copy.
-2. **Identify the break.** Read the splice-out signal and any planned duration from the source playlist. For example, an SCTE-35 cue carried in `EXT-X-DATERANGE` announces a 120-second break. Use a stable break ID across playlist refreshes and track the splice-in or updated end when available. In VOD, the starting point is a preset cue on the asset timeline. [HLS mapping for SCTE-35 cues](https://www.rfc-editor.org/rfc/rfc8216.html#section-4.3.2.7.1)
-3. **Maintain viewer playback state.** When someone tunes in, the player starts a playback session and reloads its live playlist as playback advances. SSAI associates that session with the channel and looks up breaks in the relevant playlist window. Reuse the session’s break decision on playlist refreshes and rendition switches so the pod stays consistent. When a cue and session eligibility are known, start the ad call ahead of the splice. Work back from the playlist publish deadline and leave time for selection, VAST resolution, media preparation, and fallback.
-4. **Call the publisher’s ad server and assemble the pod.** SSAI calls the ad server with the break ID, placement, available duration, creative constraints, content metadata, and permitted session signals. The ad server evaluates direct campaigns, deals, and eligible programmatic demand under publisher policy. For a programmatic slot it can issue OpenRTB requests with a cutoff, then choose ads that fit together within the pod’s duration and separation rules. It returns an ordered VAST response to SSAI.
-5. **Resolve VAST and bind each ready ad to the session.** Follow wrappers within a time and depth limit and collect the applicable event URLs. The creative preparation pipeline validates, transcodes, and packages creative renditions ahead of playback, with generic timed ID3 metadata such as creative ID, ad start, and duration. The same packaged creative can serve many viewers. SSAI checks that the required renditions are ready, then gives each selected occurrence its own ad-instance ID. For example, `ps_123 / ai_8f2` links this placement of `creative-123` to its break, duration, and VAST event URLs. If only 105 seconds are ready for a 120-second break, an illustrative policy fills the remaining 15 seconds with slate. [LtvAdx on decisions, wrappers, and validation](https://www.ltvadx.com/blog/how-ctv-ad-serving-works-end-to-end)
-6. **Stitch the playback playlist.** SSAI provides the player with session-scoped ad-instance context and a short-lived tracking token. For each rendition, SSAI publishes an HLS media playlist that references program segments, the prepared ad and fallback segments during the break, and the returning program segments as they become available. Keep each rendition’s media sequence and timing consistent across refreshes, align splice boundaries across renditions, and add HLS discontinuity signaling where required, such as when the timestamp sequence changes. [HLS discontinuity rules](https://www.rfc-editor.org/rfc/rfc8216.html#section-4.3.2.3)
-7. **Report milestones from the player’s playback clock.** A timed ID3 cue identifies the creative and its ad boundary. The player associates the cue with the current ad instance using SSAI’s session context. When playback reaches a milestone, the player calls the SSAI API with the ad-instance ID and milestone. For example, the midpoint of a 30-second spot is reported at roughly 15 seconds of ad playback. Downloading or buffering the media may happen earlier than the playback event.
-8. **Fire the VAST beacons from SSAI.** After receiving the player’s API call, SSAI validates the tracking token, session, ad instance, event, and applicable consent. It deduplicates by session, ad instance, and event, looks up the matching VAST tracking URLs, and sends the beacon requests directly.
-9. **Reconcile delivery.** Record the pod selection, stitch outcome, and each beacon outcome so ad operations can tell a no-bid, missing creative, and early viewer exit apart. An auction win notification records the auction outcome under the demand contract. Impression and completion beacons record their own delivery milestones. Reconcile delivery before using it for billing or advertiser reporting.
+### 1. Fetch the channel playlist
+
+**Input:** The origin’s rolling HLS playlist for `cook1`. Here’s what one poll sees. The SCTE-35 payload is abbreviated.
+
+```m3u8
+#EXTM3U
+#EXT-X-VERSION:6
+#EXT-X-TARGETDURATION:5
+#EXT-X-MEDIA-SEQUENCE:103
+#EXT-X-PROGRAM-DATE-TIME:2026-11-30T20:15:25Z
+#EXT-X-DATERANGE:ID="cue-77",START-DATE="2026-11-30T20:15:30Z",PLANNED-DURATION=30,SCTE35-OUT=0x...
+#EXTINF:5.000,
+https://origin.example.com/cook1/program-103.ts
+```
+
+**Output:** A shared view of the channel with segment 103 and cue 77. The fetcher can reuse that view across viewer sessions until the next poll.
+
+### 2. Turn the cue into a break
+
+**Input:** Cue 77 says the break starts at source time `20:15:30Z` and is planned to last 30 seconds.
+
+**Output:** An internal break record such as `channel=cook1, break=b77, source_start=20:15:30Z, planned_duration_s=30`. Use the same break ID when the cue reappears on the next poll. Use the actual return cue when available to determine where program resumes. For VOD, the input is a preset asset cue, such as two minutes into an episode. [HLS mapping for SCTE-35 cues](https://www.rfc-editor.org/rfc/rfc8216.html#section-4.3.2.7.1)
+
+### 3. Start or look up the viewer session
+
+**Input:** The player opens `cook1` and requests a playback playlist.
+
+**Output:** A session record such as `session=s7, channel=cook1, profile=720p, next_break=b77`. Later playlist requests still use `s7`. Save that session’s decision for `b77` so a playlist refresh or bitrate switch keeps the same ads in the same order.
+
+### 4. Ask the ad server for ads
+
+**Input:** SSAI sends the publisher’s ad server a request like this. The field names are an example of an internal API.
+
+```json
+{
+  "session_id": "s7",
+  "channel_id": "cook1",
+  "break_id": "b77",
+  "duration_s": 30,
+  "allowed_ad_durations_s": [15],
+  "max_ads": 2
+}
+```
+
+**Output:** The ad server returns VAST XML describing an ordered **pod**, the ads selected for the break. It can evaluate direct campaigns, deals, and programmatic bids under the publisher’s rules. Here’s an excerpt from the response. The second ad’s inner XML is omitted.
+
+```xml
+<VAST version="4.2">
+  <Ad id="pan15" sequence="1">
+    <InLine>
+      <AdSystem>Publisher Ad Server</AdSystem>
+      <AdTitle>Cookware offer</AdTitle>
+      <Impression>https://track.example.com/pan15/impression</Impression>
+      <Creatives>
+        <Creative>
+          <Linear>
+            <Duration>00:00:15</Duration>
+            <TrackingEvents>
+              <Tracking event="midpoint">https://track.example.com/pan15/midpoint</Tracking>
+            </TrackingEvents>
+            <MediaFiles>
+              <MediaFile delivery="progressive" type="video/mp4" width="1280" height="720">
+                https://ads.example.com/source/pan15.mp4
+              </MediaFile>
+            </MediaFiles>
+          </Linear>
+        </Creative>
+      </Creatives>
+    </InLine>
+  </Ad>
+  <Ad id="grocery15" sequence="2">
+    <!-- Second ad's InLine details omitted -->
+  </Ad>
+</VAST>
+```
+
+The ad server’s plan is **15 seconds of cookware, then 15 seconds of grocery**, for 30 seconds total. A VAST wrapper can point to another VAST document. Follow it only within the time available and retain the applicable tracking URLs. [README VAST example](../README.md#vast-response)
+
+### 5. Turn VAST into a playable ad plan
+
+**Input:** Ordered VAST ads, the media preparation service’s list of ready HLS renditions, and the publisher’s playback requirements. A *rendition* is a version of the same video at a particular quality.
+
+**Output:** A session-specific plan that the stitcher can use:
+
+| Slot | Break offset | Ad instance | Ready media for the 720p playlist |
+|---|---|---|---|
+| 1 | 0–15 s | `ai1` for `pan15` | `pan15/720p/0.ts` through `2.ts` |
+| 2 | 15–30 s | `ai2` for `grocery15` | `grocery15/720p/0.ts` through `2.ts` |
+
+The MP4 in VAST identifies source media. The stitcher uses prepared HLS segments that the player can play at each required quality. Record the VAST tracking URLs under `s7/ai1` and `s7/ai2`. The same prepared ad can play for many viewers, but each occurrence has its own ID. If slot 2 is unusable at the cutoff, replace it with another compatible ad or a 15-second fallback under publisher policy. [What if the creative cannot be stitched?](#what-if-the-selected-creative-cannot-be-stitched)
+
+### 6. Write the viewer’s stitched playlist
+
+**Input:** The channel’s program playlist, break boundaries, and the ready ad plan above. Suppose the upstream feed signals a return to program at `20:16:00Z` and segment 110 is available.
+
+**Output:** A media playlist for `s7`. This is one 720p snapshot showing the complete replacement break. Each ad is three five-second segments. The player gets the slot-to-ad-instance mapping and a short-lived tracking token separately under the example API contract.
+
+```m3u8
+#EXTM3U
+#EXT-X-TARGETDURATION:5
+#EXT-X-MEDIA-SEQUENCE:103
+#EXTINF:5.000,
+https://origin.example.com/cook1/program-103.ts
+#EXT-X-DISCONTINUITY
+#EXTINF:5.000,
+https://media.example.com/pan15/720p/0.ts
+#EXTINF:5.000,
+https://media.example.com/pan15/720p/1.ts
+#EXTINF:5.000,
+https://media.example.com/pan15/720p/2.ts
+#EXT-X-DISCONTINUITY
+#EXTINF:5.000,
+https://media.example.com/grocery15/720p/0.ts
+#EXTINF:5.000,
+https://media.example.com/grocery15/720p/1.ts
+#EXTINF:5.000,
+https://media.example.com/grocery15/720p/2.ts
+#EXT-X-DISCONTINUITY
+#EXTINF:5.000,
+https://origin.example.com/cook1/program-110.ts
+```
+
+The discontinuity tags signal timestamp changes in this example. Keep break boundaries aligned across qualities so switching bitrate preserves the same break. [HLS discontinuity rules](https://www.rfc-editor.org/rfc/rfc8216.html#section-4.3.2.3)
+
+### 7. Use a timed cue to report playback
+
+**Input:** The first cookware segment includes timed ID3 metadata, a small tag carried in the media with an associated playback time. Here is its decoded value at the ad’s start. The JSON shape is illustrative.
+
+```json
+{"type":"ad_start","creative_id":"pan15","duration_ms":15000}
+```
+
+The packaged cue can be shared across sessions. The player combines its playlist position with the session’s ad plan to identify `ai1`. This also handles the same creative appearing twice. When the playhead reaches 7.5 seconds into this ad, it reports midpoint.
+
+**Output:** An API call from the player to SSAI, with its tracking token in the authorization header.
+
+```http
+POST /v1/ad-events
+Authorization: Bearer <tracking-token>
+Content-Type: application/json
+
+{"session_id":"s7","ad_instance_id":"ai1","event":"midpoint","ad_position_ms":7500}
+```
+
+### 8. Fire the matching VAST beacon
+
+**Input:** The player’s midpoint report and the tracking URL SSAI saved for `s7/ai1`.
+
+**Output:** SSAI verifies the token and ad instance, checks for a duplicate using `s7/ai1/midpoint`, and calls the tracking endpoint directly. For example, `GET https://track.example.com/pan15/midpoint` returns `204`. A player retry of the same milestone should count once. Record the outcome if the tracking endpoint times out. [Server-side tracking and duplicate events](#what-are-weaknesses-of-server-side-pixel-tracking-and-how-do-we-prevent-fraud-and-other-problems)
+
+### 9. Compare selected ads with what played
+
+**Input:** The pod decision, the stitched ad instances, player reports, and beacon responses.
+
+**Output:** For example, `b77 / ai1 / midpoint / reported / beacon HTTP 204`. If the viewer leaves at 8 seconds, slot 1 has no completion report and slot 2 has no start report. Reporting can show two ads selected, one started, and zero completed for this session.
 
 ### When exactly does each beacon fire?
 
-Suppose the first ad lasts 30 seconds. The player can use an ad-start ID3 cue and its playback clock to calculate the milestones below. Another option is to package timed cues for each milestone and report them when the playhead reaches their presentation times.
+For the **15-second** cookware ad, these times are relative to the start of that ad. Slot 2 starts its own clock at zero.
 
-| Playback milestone reported to SSAI | VAST beacon sent by SSAI |
+| Playback reported to SSAI | Beacon SSAI fires if provided in VAST |
 |---|---|
-| Ad starts playing | Impression and start, when configured |
-| Ad reaches 7.5 seconds | First quartile |
-| Ad reaches 15 seconds | Midpoint |
-| Ad reaches 22.5 seconds | Third quartile |
-| Ad finishes playing | Complete |
+| Ad starts | Impression and start, as defined by the integration |
+| 3.75 seconds | First quartile |
+| 7.5 seconds | Midpoint |
+| 11.25 seconds | Third quartile |
+| Ad finishes | Complete |
 
-If the viewer changes channels at 8.2 seconds, the 7.5-second milestone can already have been reported. The later milestones remain unreached even if the device buffered the full ad. This is **player-triggered, server-fired tracking**. The player supplies the playback signal and SSAI controls delivery to the VAST endpoints. A segment-request-triggered design uses media retrieval as its signal, which can get ahead of playback. [LtvAdx tracking comparison](https://www.ltvadx.com/blog/ssai-ad-tracking-server-side-vs-client-side-beacons)
+The player may download all three segments before it reaches midpoint. In this design, the API call comes from the player’s playback clock. SSAI sends the third-party tracking request. [Tracking modes](https://www.ltvadx.com/blog/ssai-ad-tracking-server-side-vs-client-side-beacons)
 
 ## How do VOD insertion and live break replacement differ?
 
@@ -2182,7 +2334,11 @@ The following policies are illustrative. [README architectures](../README.md#sca
 | Go decisioning and demand | Load-balance healthy instances, limit per-publisher and per-partner concurrency, propagate deadlines, and reuse a decision keyed by publisher, session and opportunity on safe retry. Under overload shed expired work first. If eligible demand or required state is unavailable, return no-fill or the agreed fallback by the deadline. |
 | Publisher playback and measurement | Publisher SSAI uses slate, house ads, or underlying break content according to policy. The player skips an unavailable overlay. A separate ingestion path validates stable event IDs and retries durable delivery without delaying playback. |
 
-**Empty, black, or silent channels.** Track playlist age, media-sequence progress, segment fetch results, track presence, frame luminance, and audio energy. A black frame or quiet scene can be valid. Over several segments, combine those signals with decoder and origin health before flagging a blackout. For example, a stalled sequence plus repeated segment 404s marks a gap and opens a per-feed circuit breaker. Retry occasional probes and resume from the newest useful segment when the feed recovers. An advancing feed with sustained black video and silence gets an unavailable context interval under the agreed policy. Preserve unaffected modalities if useful and avoid inferring safety or carrying stale context across the gap.
+**What if a channel stops sending usable video?**
+
+- **The playlist stops moving.** If segment 104 remains the newest entry and repeated downloads return 404, mark a gap and slow down retries for that feed. When it recovers, resume with the newest segment that can still help a viewer.
+- **The playlist moves but the video is black and silent.** Check several segments for missing tracks, decode errors, or sustained black frames and silence. A single quiet shot can be valid. If the feed goes dark, mark that interval as unavailable and use the agreed ad fallback.
+- **One signal is missing.** If speech works and video is unavailable, keep the transcript and mark vision missing. If a campaign requires visual safety evidence, skip that campaign for the gap.
 
 | VOD step | Failure, overload, and recovery |
 |---|---|
@@ -2213,17 +2369,67 @@ At an illustrative **500K playback events/s**, 256 partitions average about **2K
 
 **Flink timing.** The [live context timing example](#what-aggregation-window-and-flush-interval-should-flink-use-for-live-context) gives the six-second source interval and publication policy. Reporting has its own illustrative schedule: group playback events by minute and publish changed counts every five seconds, with corrections for late events.
 
-**Redis example.** In the key names below, the hash tag keeps the two keys for one feed epoch in the same cluster slot. Use UTC epoch milliseconds for scores, with readable times in the values for this example.
+### What does recent channel context look like in Redis?
+
+> “I keep a short timeline of what was on each channel. Redis holds the start and end times and a few tags for each window. The same timeline can serve every viewer of that feed.”
+
+- **`p1:cook1:e9` identifies the feed.** `p1` is publisher 1, `cook1` is its cooking channel, and `e9` is feed epoch 9. An **epoch** identifies one generation of the source timeline. If the feed restarts and its timestamps reset, use a new epoch so a request for the new timeline cannot accidentally read an old scene.
+- **`w104` identifies one context window.** In this example it covers segment 104. It stays the same when late speech results update the window. Its version changes from 1 to 2.
+- **The two Redis keys work together.** `ctx:{p1:cook1:e9}:starts` is a sorted set, a list ordered here by start time in UTC epoch milliseconds. `ctx:{p1:cook1:e9}:windows` is a hash, a lookup table from window ID to its record. The braces keep both keys on the same Redis Cluster slot so they can be updated together. [Redis Cluster hash tags](https://redis.io/docs/latest/management/scaling/)
+
+Example sorted set, with times shown in UTC for readability:
+
+| Start time | Window ID |
+|---|---|
+| 20:15:00 | `w104` |
+| 20:15:06 | `w105` |
+| 20:15:12 | `w106` |
+
+Example fields in `ctx:{p1:cook1:e9}:windows`:
 
 ```text
-ctx:{p1:cook1:e9}:starts   ZSET   score=<epoch ms for 20:15:00Z> member=w104
-ctx:{p1:cook1:e9}:windows  HASH   field=w104
-value={"from":"20:15:00Z","to":"20:15:06Z","rev":2,"tags":["pasta","cookware"],"safety":"eligible","coverage":["vision","speech"]}
+w104 → {"from":"20:15:00Z","to":"20:15:06Z","rev":2,"tags":["pasta","cookware"],"safety":"eligible"}
+w105 → {"from":"20:15:06Z","to":"20:15:12Z","rev":1,"tags":["tomato","cookware"],"safety":"eligible"}
+w106 → {"from":"20:15:12Z","to":"20:15:18Z","rev":1,"tags":[],"safety":"unknown","kind":"promo"}
 ```
 
-For a viewer at source time `20:15:04Z`, find the latest start at or before that time. Redis finds `w104` at `20:15:00Z`, and the service returns its pasta and cookware tags because the interval ends at `20:15:06Z`. At exactly `20:15:06Z`, look for the next window. If it is missing, return no eligible context for that position. Keep the serving windows non-overlapping, or query candidate overlaps explicitly. Update the index and record together, reject older revisions, and prune members and records outside retention. Start with an illustrative 30-minute live history if it covers the supported delay. For very hot reads, replicate shared immutable context in regional and process-local caches, coalesce misses, and bound cache age. Keep viewer-specific decisions scoped to eligibility and session.
+For an **overlay** request at `20:15:04Z`, find the latest start at or before that time. Redis finds `w104`. Its end is `20:15:06Z`, so the service can use its tags. At exactly `20:15:06Z`, the next window takes over. If no window contains the requested time, that position has no cached context. These examples assume windows do not overlap.
 
-**PostgreSQL.** Start with a highly available writer and use replicas for read-heavy workloads that tolerate replication lag. Index VOD lookup by publisher, asset ID, version, and start offset. Add table partitioning when pruning or retention warrants it. If one writer is measurably saturated after batching and cache fixes, distribute assets by a hash of publisher and asset ID so each asset’s versions stay together. Avoid a write per playback event in the metadata database. For actual inference overload on one feed, distribute pure work by segment or modality before Flink regroups by feed and source time. Salt associative counters, while preserving per-feed scene alignment. [Hello Interview sharding lesson](https://www.hellointerview.com/learn/courses/system-design/lesson/thinking-in-scale/sharding)
+### How does one ad break use the Redis cache?
+
+> “SSAI gives me the break’s position on the source timeline. I look backward from that position for recent, eligible program context, then use what I found to ask for ads.”
+
+1. **Get the break position.** Publisher SSAI asks for two 15-second ads for break `b77` on `p1:cook1:e9`. Suppose it starts at `20:15:18Z` in source time. A delayed viewer can reach it later. The lookup still uses `20:15:18Z`.
+2. **Look back for recent program context.** Suppose the agreed rule is to use the latest eligible program window overlapping the **12 seconds before the break**, from `20:15:06Z` up to but excluding `20:15:18Z`. Read the window IDs from the sorted set by start time, newest first, then fetch their records. For a range that starts mid-window, also check the window starting just before the lower bound for overlap. [Redis sorted-set range queries](https://redis.io/docs/latest/commands/zrange/)
+3. **Pick the eligible window.** `w106` is newer but it’s a promo with unknown safety. Skip it under this example policy. `w105` is eligible and supplies `tomato` and `cookware`. `w104` ended at the lookback boundary and is outside the range.
+4. **Request and return ads.** Go uses the context tags, duration constraints, and publisher rules to ask demand for eligible video ads. Several viewers can reuse the same cached window. Their decisions may differ based on campaign and viewer rules. Go returns eligible ads or no-fill to the publisher’s SSAI, which handles stitching. If `w105` has yet to arrive by the deadline, use the agreed generic fallback or no-fill.
+
+The **12-second lookback** says how far before the break we’re willing to look. The **Redis retention period** says how far back in the feed the cache can answer at all. A viewer who is 10 minutes behind can still use a 12-second lookback around their delayed break if those windows are still cached.
+
+### How much live video history should Redis keep?
+
+> “I’d start with 30 minutes of context, assuming we support viewers up to 20 minutes behind the source. Redis holds small descriptions of the video. The publisher serves the video itself.”
+
+An illustrative budget is **20 minutes of supported playback delay + 1 minute for pre-break lookback + 9 minutes of margin** for timing variation and operational recovery. Increase it if the product supports more DVR or time-shifted playback. For example, a two-hour DVR product could keep the most recent half hour in Redis and use a separate historical store for older positions if that lookup fits the deadline.
+
+Six-second windows give **300 records per channel in 30 minutes**. Across 10,000 channels that’s **3 million records**. At 1 KB of data each, that’s roughly **3 GB of record data** before Redis overhead, the sorted-set index, replicas, and spare capacity. Measure real key sizes before choosing the fleet.
+
+Prune the index entry and its matching record together when the window ends before the retention cutoff. A busy feed needs periodic cleanup even if its keys never expire. Expire abandoned feed keys as well. Update the index and value together and reject an older version if a retry arrives out of order. Keep the matching context fresh enough for the requested source position and policy. An entry still being cached does not automatically make it eligible.
+
+### What shard keys should I use and why?
+
+> “A shard is one slice of the data or work. I use a key that keeps records together when they need to be read or combined together. I split high-volume work where the pieces can be processed independently.”
+
+| System | Shard or grouping key | Why and example |
+|---|---|---|
+| **Kafka live analysis** | `publisher:channel:epoch`, for example `p1:cook1:e9` | Speech and vision for the same feed go to the same partition. Some partitions hold many feeds. Avoid publisher alone, which could send all of a large publisher’s channels to one partition. |
+| **Flink live context** | Group by the same feed key, then by source-time interval within that feed | One worker can combine speech and frames for `w105`. If decoding a feed is the expensive part, run its segments in parallel upstream, then group the results back together in Flink. |
+| **Redis Cluster** | Hash tag `{publisher:channel:epoch}` | A feed’s start index and records land together, so one shard can answer a break lookup. A different feed can land on a different shard. Sharding across feeds spreads their load. |
+| **Kafka playback events** | `publisher:decision_id` | One viewer’s events for a decision stay together, while requests from a million sports viewers can spread across partitions. Using channel alone would put all of those viewers on one partition. |
+| **Flink reporting** | `publisher:campaign:minute:bucket`, with `bucket = hash(decision_id) % 32` for a busy campaign | For example, split a campaign’s 320,000 starts into 32 partial counts, then add those counts for its minute total. Count each distinct event once before summing. |
+| **PostgreSQL VOD metadata**, if one primary becomes a bottleneck | Hash `publisher:asset_id` | All versions and scenes of `p1:pasta42` go to one database. Most lookups can go straight there. Start with an indexed primary and cache first. Split the database when measurements show the primary is still overloaded. |
+
+**What if one channel is hot?** If 1,000 decisions on one API instance all need the same sports window, group those requests around one Redis read and share the result briefly. A replica can help with reads if its lag is acceptable. Adding more Redis shards alone leaves `{p1:sports:e1}` on one shard. If that feed’s stored history itself becomes too large or expensive to read, consider including the source hour in the Redis hash tag, for example `{p1:sports:e1:2026-11-30T20}`. The decision service then checks both hour buckets when a break straddles 21:00. Start with the simpler feed key until you need that tradeoff. [Redis Cluster placement](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/) · [Sharding lesson](https://www.hellointerview.com/learn/courses/system-design/lesson/thinking-in-scale/sharding)
 
 ## How do I recover with seven days of Kafka retention?
 
