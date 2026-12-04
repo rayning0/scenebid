@@ -451,23 +451,29 @@ flowchart TD
     linkStyle 10,11 stroke:#1d4ed8
 ```
 
-**Ingest and analysis.** Analyze VOD assets long before playback. Publishers upload videos to our **[Amazon S3](https://aws.amazon.com/s3/)**, which gives durable, scalable media storage. Or publishers give us [MRSS feeds](https://videonest.co/resources/mrss/) with links to their new MP4 videos for movies and TV episodes. We'd regularly download their videos and metadata from their MRSS links to S3. [S3 notifications](https://docs.aws.amazon.com/AmazonS3/latest/userguide/EventNotifications.html) or **[Amazon EventBridge](https://aws.amazon.com/eventbridge/)** place durable jobs on **[Amazon SQS](https://aws.amazon.com/sqs/)**, so ingestion can absorb bursts without losing work.
+**From upload to scene index**
 
-**[AWS Step Functions](https://aws.amazon.com/step-functions/)** coordinate probe, shot detection, frame extraction, transcription, multimodal analysis, validation, and publishing. Each stage writes a versioned artifact to S3 and can be retried independently.
+1. **Ingest the video.** A publisher uploads an MP4 or gives an MRSS feed, which has links to MP4 files for movies and TV episodes. We store each video in S3. For example, a revised edit of a cooking episode becomes `pasta42/v3`. An S3 event goes through EventBridge to SQS, where the job can wait if a publisher uploads many titles at once. [Amazon S3](https://aws.amazon.com/s3/) · [Amazon SQS](https://aws.amazon.com/sqs/)
+2. **Extract the evidence.** Step Functions coordinates the stages. AWS Batch starts CPU jobs as ECS tasks on EC2. Those jobs use FFmpeg to inspect the file, find shot changes, and extract audio and representative frames. [AWS Step Functions](https://aws.amazon.com/step-functions/) · [AWS Batch](https://docs.aws.amazon.com/batch/latest/userguide/what-is-batch.html) · [FFmpeg](https://www.ffmpeg.org/about.html)
+3. **Run the models.** AWS Batch starts GPU tasks to transcribe audio and analyze sampled frames. For example, the transcript says “add the pasta,” and a frame shows a frying pan. After a task writes a chunk’s timestamped results to S3, the workflow records the chunk as complete. That record is a **checkpoint**. If chunk 18 fails, the workflow retries it and reuses the results from chunks 1–17.
+4. **Publish the finished version.** Validate the time ranges and required fields before publishing. Keep the source media, transcripts, frames, and versioned results in S3. Store searchable scene rows, model versions, and publication status in Aurora PostgreSQL. Cache frequently read scene rows in Redis so repeated requests for `pasta42/v3` can reuse the same lookup. [Aurora PostgreSQL](https://aws.amazon.com/rds/aurora/) · [ElastiCache for Redis](https://aws.amazon.com/elasticache/)
 
-Use **[AWS Batch](https://docs.aws.amazon.com/batch/latest/userguide/what-is-batch.html)** to schedule finite ECS tasks on EC2. CPU jobs use [FFmpeg](https://www.ffmpeg.org/about.html) for probing, shot detection, and frame extraction. GPU jobs run offline transcription and vision inference. Each task exits after writing its results.
+**Where analysis costs come from**
 
-Compare managed model APIs such as **[Amazon Bedrock](https://aws.amazon.com/bedrock/)** or **[SageMaker asynchronous inference](https://aws.amazon.com/sagemaker/ai/)** against self-hosted open-weight models. Move to **[Amazon EKS](https://aws.amazon.com/eks/)** with NVIDIA GPU nodes only when sustained utilization, custom scheduling, or model-serving requirements justify its operational cost.
+Sample frames at useful points, such as shot changes, and transcribe each version once. Start with cheaper checks for objects, logos, or on-screen text. Send ambiguous or safety-sensitive scenes to a larger model. Cache results using the media, frame, model, and prompt versions. Track the evidence and confidence alongside GPU time, model tokens, and cost.
 
-**Storage and serving.** Keep source video, frames, transcripts, evidence, and immutable annotation manifests in **Amazon S3**. Store searchable metadata, model versions, review state, and publication status in **[Amazon Aurora](https://aws.amazon.com/rds/aurora/) PostgreSQL**; use [pgvector](https://cloud.google.com/discover/what-is-pgvector) or [OpenSearch](https://opensearch.org/faq/) only if semantic search is required. Keep frequently requested live context and short-lived decision caches in **[Amazon ElastiCache](https://aws.amazon.com/elasticache/) for Redis**. Run stateless Go API instances behind a load balancer and scale them independently of analysis workers.
+AWS Batch is the starting point for offline jobs. Compare managed inference with self-hosted models using measured throughput and cost. Consider a dedicated GPU pool on EKS when sustained load or custom scheduling justifies running it. Add a search engine or vector index if the product needs similarity search. [Amazon Bedrock](https://aws.amazon.com/bedrock/) · [SageMaker asynchronous inference](https://aws.amazon.com/sagemaker/ai/) · [Amazon EKS](https://aws.amazon.com/eks/)
 
-**Analysis cost control.** Do not send every frame to a large multimodal model. Use a cascade: FFmpeg and shot detection first, transcription once per title, inexpensive visual classification/OCR/logo detection next, and expensive multimodal reasoning only for ambiguous, commercial, or safety-relevant segments. Cache results by content hash, model version, prompt version, and frame hash. Batch requests where possible and retain confidence, evidence, token usage, GPU-seconds, and cost for every stage.
+**How publishers use the scene index**
 
-**Ad decisioning.** The publisher’s player SDK requests contextual overlay opportunities and ad decisions from the Go decisioning service using the asset ID and the relevant content timestamp. The publisher’s player or SDK renders the selected overlay at the specified content time. The publisher’s SSAI service also requests video ads from our Go decisioning service using the asset ID and cue timestamp. At each VOD cue point, its SSAI stitches selected video ads into the publisher’s HLS playback manifest, then serves this manifest to the publisher’s player.
+| Caller         | Example request                                                                      | What the publisher does with the result                                         |
+| -------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------- |
+| Player SDK     | Ask for an overlay at 12:10 in `pasta42/v3`.                                         | Show the selected overlay while the pasta scene is still playing.               |
+| Publisher SSAI | Ask for video ads for the publisher’s preset cue point at 12:30 in the same version. | Insert the selected video ads into its HLS playlist and serve it to the player. |
 
-For both requests, the Go decisioning service looks up precomputed scene context at the relevant point on the asset timeline, applies publisher rules, and queries eligible demand where appropriate. Demand integrations account for budget pacing, frequency caps, ad-pod constraints, bid timeouts, and no-bid responses. **OpenRTB** can carry programmatic bid requests and responses. The service returns no-fill when the required context or demand is unavailable by the deadline.
+The Go decision API looks up the relevant scene on the exact asset version, checks publisher and slot rules, and can send an OpenRTB request to eligible demand partners. If context or eligible demand is unavailable by the deadline, Go returns **no-fill**, meaning it selected no ad. Run Go behind a load balancer so playback requests can scale independently of offline analysis. [CTV bid flow](#openrtb-bid-flow-for-ctv)
 
-**Measurement.** Publish impression, completion, click, and error events to **[Apache Kafka](https://kafka.apache.org/intro/)**, then process and aggregate them with **[Apache Flink](https://flink.apache.org/)** and store analytical results in **Amazon S3** for reporting. Kafka provides a durable event stream and replay; Flink supports streaming aggregation and late-event handling. A selected bid is not an impression: record display events separately and account for duplicate or delayed delivery.
+**Playback measurement.** Publish impression, completion, click, and error events to Kafka. Flink groups them for reporting and writes the results to S3. For example, if a viewer leaves after the first ad, the second ad can be selected without producing a playback event. Retain distinct decision and playback records, count duplicate events once, and allow late reports to update totals. [Apache Kafka](https://kafka.apache.org/intro/) · [Apache Flink](https://flink.apache.org/)
 
 ### Live linear TV: Analyze each channel feed continuously
 
@@ -512,30 +518,35 @@ flowchart TD
     linkStyle 15,16 stroke:#1d4ed8
 ```
 
-**Ingest and inference.** In this proposed AWS deployment, long-running Amazon ECS tasks on EC2 poll each channel and use FFmpeg on CPU to decode segments and map timestamps to source content time. The same ingest service handles both CPU boxes. It sends audio and sampled frames in parallel to separate ECS services on GPU-backed EC2 instances. Each service keeps its model loaded across requests and scales independently. Benchmark a smaller CPU speech model if it can meet the latency target. [AWS ECS GPU task definitions](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/ecs-gpu.html)
+**From a live segment to scene context**
 
-The inference branches return their observations to the ingest task, which publishes each result to Kafka as it arrives. The diagram shows that data flow. If vision times out, the ingest task can still publish ready speech observations and record the missing vision result. Flink consumes completed observations from Kafka, aligns them by feed and source time, and writes recent context to Redis. A Flink replay reuses those observations without running the models again.
+Analyze each feed once and reuse the results across its viewers. In the proposed AWS deployment, one CPU-based ECS service handles polling and decoding. Two separate ECS services on GPU-backed EC2 keep the speech and vision models loaded. They can scale independently. If vision falls behind while speech is on time, add vision capacity. A smaller CPU speech model is also an option if it meets the deadline. [AWS ECS GPU task definitions](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/ecs-gpu.html)
 
-| Analysis step | Sample input → output | Why it’s there |
-|---|---|---|
-| **Poll and fetch** | Rolling media playlist → new `segment_104.ts` and its timeline metadata | Process each new segment once per feed and detect discontinuities or restarts. |
-| **Decode and map time** | Segment bytes, program date-time, and presentation timestamps → audio windows and sampled frames tagged with source content time | Give speech and vision a common timeline so their results can be joined later. |
-| **Speech-to-text** | Timestamped audio window → “Add the pasta to the pan,” with start and end times | Capture what’s being said. |
-| **Vision inference** | Timestamped frames → observations such as `pasta`, `frying pan`, and `stovetop` | Capture what’s visible, including objects and actions the speaker never names. |
+| Step | Example input → output |
+|---|---|
+| **Poll and fetch** | The cooking channel’s rolling HLS playlist → new `segment_104.ts` and its timeline metadata. Track which segments have already been fetched and detect discontinuities or feed restarts. |
+| **Decode and map time** | Segment bytes and timing information → audio and sampled frames tagged with source content time. FFmpeg handles the media extraction. |
+| **Speech-to-text** | The segment’s audio → “Add the pasta to the pan,” with start and end times. |
+| **Vision inference** | Sampled frames → `pasta`, `frying pan`, and `stovetop`, with the times those items were visible. |
+| **Kafka, Flink, and Redis** | Separate speech and vision observations → a timed scene record in Redis, such as `20:15:00–20:15:06 UTC`, tagged `pasta` and `cookware`. |
 
-**Timing and decisions.** At larger scale, Kafka observations are keyed by channel. Flink handles late or out-of-order observations and can combine the transcript and visual evidence into a cooking scene interval. Redis keeps current and recent scene context with a short expiration so both publisher integrations can reuse it. The boxes show processing steps. For an initial deployment, one worker can handle several steps and publish context directly to Redis.
+The CPU task sends audio and frames to both models in parallel. It publishes each completed result to Kafka, keyed by feed. If vision times out, speech can still reach Kafka with vision marked missing. Flink aligns results by source time, even when they arrive out of order. It publishes recent context to Redis. If Flink restarts, it can replay the completed observations without rerunning the models. An initial deployment can use a worker and write context directly to Redis.
 
-Live analysis keeps workers ready for the next segment and gives each inference request a deadline. VOD uses Step Functions and AWS Batch to process a complete asset, retry slower stages, and publish the finished annotations before anyone presses play. [VOD analysis design](#vod-analyze-once-serve-many-viewers)
+**How publishers use live context**
 
-The publisher’s player SDK requests contextual overlay opportunities and ad decisions from the Go decisioning service using the channel ID and the relevant timestamp on the viewer’s playback timeline. It renders the selected overlay at the intended content time. The publisher’s SSAI service also requests video ads from the Go decisioning service for SCTE-35 ad breaks, identifies each break by its position on the channel timeline, and stitches selected ads into the HLS manifest it serves to the publisher’s player. For both paths, the Go decisioning service retrieves the context for the requested content time and selects eligible demand.
+- **Overlays.** The player SDK sends the channel and source content position for the scene on screen. A viewer watching ten minutes behind still requests the timestamp of the cooking scene they’re seeing. Before displaying a prefetched overlay, the player checks that the viewer is still within its valid window. A seek or a scene change may require a fresh decision.
+- **Video breaks.** Publisher SSAI detects an SCTE-35 cue, which signals an upcoming break. It maps the cue to the source timeline and sends its position, duration, and deadline to Go. For a break at `20:15:30 UTC`, Go can use the latest eligible program context before the break. The publisher stitches the returned ads into its HLS playlist.
+- **Shared context, individual decisions.** Both calls can read the same scene tags, timestamps, and safety signals. Go and its demand partners still apply the publisher’s rules and any permitted audience signals. For example, one viewer may already have reached a campaign’s frequency cap.
 
-Shared context contains the scene description, category, media timestamp, and safety signals. The session-specific decision applies publisher rules and privacy-permitted audience signals, including frequency caps if needed. Demand partners may independently enforce campaign eligibility, budgets, and pacing before returning bids. A channel ID alone is insufficient because viewers may be at different playback positions due to buffering, DVR, or restart behavior. For prefetched overlays, the selected ad must still be valid for the intended content interval when it is shown. A seek, scene change, or delayed display may require a new decision.
+**Reusing analysis for scheduled reruns**
 
-**Known assets and live content.** FAST channels often play assets available before airtime. When the source asset is known, analyze it ahead of time and map channel playback timestamps to the asset's stored scene timeline. Use real-time inference for live, newly inserted, or unmatched content. Shared channel context is reused across viewers, while campaign eligibility, frequency caps, and final decisions can vary by session.
+A FAST channel may air an episode we’ve already analyzed. If the publisher can map the channel’s source time to the exact asset version and offset, reuse the VOD scene index. Run live inference for new segments, live inserts, or content we can’t safely match. [VOD analysis design](#vod-analyze-once-serve-many-viewers)
 
-**Latency and reliability.** For a live overlay ad, relevant media must reach the analysis service far enough before viewer’s playback position to analyze the scene, make the ad decision, and give the publisher player SDK time to prepare the creative before the overlay is due. Measure this lead time against each viewer’s playback timeline. For live stitched video ads, work backward from the publisher’s SSAI manifest deadline for the signaled ad break to budget time for context lookup, bidding, and creative readiness.
+**Meeting the live deadline**
 
-The SceneBid demo took about 15 seconds (61.4/4 for `qwen3-vl:2b-instruct` model) of vision inference to analyze each 15-second video window. A serial worker at that rate is too slow for a continuous TV channel. Measure whether batching, smaller models, parallelism, or pre-analysis makes the pipeline faster than incoming video. If context arrives too late, a model fails, or a request exceeds its deadline, fall back to a publisher-approved generic ad or no-fill rather than delaying playback. Support discontinuities, channel restarts, and DVR/seek by mapping media timestamps to the viewer's playback position instead of assuming every viewer is at the live edge.
+For an overlay, measure how much time passes between the source segment becoming available and the viewer reaching the intended scene. Analysis, decisioning, and loading the overlay all have to fit in that time. For a video break, work backward from when publisher SSAI must publish the playlist. Leave time to look up context, get bids, and prepare playable ad media.
+
+In one demo run, `qwen3-vl:2b-instruct` took about 15 seconds of vision inference for each 15 seconds of video. At that rate a serial worker has almost no time left for downloading, decoding, or variation between scenes. Benchmark smaller models, frame sampling, batching, and parallel workers at the target rate. If a model fails or context arrives too late, use a publisher-approved generic ad or return no-fill so playback can continue.
 
 ### Follow one cooking scene through the whole system
 
@@ -739,7 +750,11 @@ The VAST 4.2 Wrapper in `adm` points to a second VAST document at `VASTAdTagURI`
 </VAST>
 ```
 
-**Pacing and frequency capping.** Pacing controls how quickly a campaign spends its budget or delivers impressions over time. A DSP that is ahead of its spending plan can bid on fewer eligible requests. Frequency capping limits repeated exposure (example: up to 3 impressions/day per identifiable household) where allowed. The DSP can enforce advertiser caps using the identity signals and impression history it has. A publisher or SSP can also enforce its own limits, such as avoiding repeat creatives in a pod. Cross-device or cross-publisher caps depend on the identity/measurement coverage available to the party enforcing them.
+**Pacing and frequency capping**
+
+- **Pacing spreads a campaign’s budget or impression goal over time.** Suppose a cookware campaign has a $700 budget for seven days. An even plan averages $100 per day. If it spends $160 on day one, the DSP can bid on fewer eligible opportunities to bring spending back toward the plan.
+- **Frequency capping limits how often the same viewer or household sees a campaign.** With a cap of three impressions per day, a DSP can pass on the next opportunity once it has counted three eligible impressions for that household. The cap applies where the DSP can identify the household and has permission to use that information.
+- **Publishers can also set rules for a single break.** For example, a publisher or SSP can stop the same creative from appearing twice in one ad pod. A cap across devices or publishers depends on which exposures the party enforcing it can recognize and measure.
 
 #### Programmatic Ad Buying Models
 
