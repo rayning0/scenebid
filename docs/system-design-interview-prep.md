@@ -46,6 +46,7 @@ Rehearsal guide for Jan’s interview. The [SceneBid README](../README.md) docum
     - [How do I partition Kafka by channel?](#how-do-i-partition-kafka-by-channel)
     - [Why use Flink and what does its output look like?](#why-use-flink-and-what-does-its-output-look-like)
     - [What data does Flink keep in state?](#what-data-does-flink-keep-in-state)
+    - [What aggregation window and flush interval should Flink use for live context?](#what-aggregation-window-and-flush-interval-should-flink-use-for-live-context)
     - [How should Flink handle late observations and watermarks?](#how-should-flink-handle-late-observations-and-watermarks)
     - [Do I need Kafka and Flink on day one?](#do-i-need-kafka-and-flink-on-day-one)
   - **VOD jobs and GPU capacity**
@@ -1182,6 +1183,26 @@ A clean way to explain it:
 
 > “Kafka holds the stream of observations. Flink reads and joins or aggregates them, using state while it waits for related observations. Redis serves recent context to the ad decision service; PostgreSQL can retain context for later lookup.”
 
+## What aggregation window and flush interval should Flink use for live context?
+
+> “I’d group speech and vision over one source segment, about six seconds. I’d publish as soon as there’s useful evidence. I’d wait up to one second to combine updates only if it saves Redis writes and still leaves enough time for the ad.”
+
+| Setting | Starting point | Why |
+|---|---|---|
+| **Aggregation window** | One source segment, about **6 seconds** in this design. Use its actual start and end times. | Speech and vision describe the same slice of video. Publish context for that slice and merge adjacent results later if the scene continues. |
+| **Flush interval** | **Publish immediately** when useful context arrives or changes. If writes are too frequent, wait **up to 1 second** from the first ready update to combine nearby changes. | Publishing early leaves more time for ad selection and preparation. A short wait can turn two Redis writes into one. With no changes, there is nothing to publish. |
+
+**Cooking example.** Both models are analyzing the segment from `20:15:00` through `20:15:06` on the source timeline.
+
+| Wall-clock time | What Flink publishes |
+|---|---|
+| `20:15:10` | Vision reports cookware. Flink publishes version 1 for that six-second segment and marks speech as pending. |
+| `20:15:11` | Speech adds “pasta.” If the update is still useful, Flink publishes version 2 for the same segment. |
+
+If publisher policy requires both signals, version 1 stays ineligible for that decision and the caller gets the agreed fallback if the deadline arrives first. If both results arrive within a configured one-second wait, Flink can publish one combined update. Keep that wait only if the write savings justify the delay.
+
+These are starting assumptions. With 30-second playlist polls, publish ready results from the batch as they become useful. A fast flush cannot recover time spent waiting for the playlist. Watermarks and allowed lateness govern how long Flink can accept corrections. A usable first result can be published before the window closes. [Watermark versus ad deadline](#watermark-versus-ad-deadline)
+
 ## How should Flink handle late observations and watermarks?
 
 Suppose these observations describe the same six-second interval:
@@ -2143,7 +2164,7 @@ These partition counts are starting points for a load test. Measure records and 
 
 At an illustrative **500K playback events/s**, 256 partitions average about **2K events/s per partition** before skew. Measure at real record sizes and replication settings. The 500K decision request target does not directly determine playback event rates. A pod may yield multiple milestones per ad, while some decisions yield none. If a raw stream grows, increase parallelism and plan a controlled repartition or topic migration when key ordering matters. Kafka ordering is per partition. Changing partition counts can move a key. [Hello Interview Kafka lesson](https://www.hellointerview.com/learn/courses/system-design/lesson/scaling-writes/kafka) · [Apache Kafka design](https://kafka.apache.org/43/design/design/)
 
-**Flink timing.** Start with a six-second source segment interval and event-time alignment on its actual bounds. Publish a provisional update as soon as usable evidence is available, optionally coalescing updates for up to one second. An illustrative two-second watermark lag and six seconds of allowed lateness apply when observations arrive continuously. With 30-second polling batches, publish the ready observations immediately, configure idleness and lateness based on observed lag, and avoid waiting for the next batch to advance the watermark before serving. Mark coverage and completeness explicitly. Merge adjacent compatible results when useful, and emit revision updates for still-relevant context. Separately, reporting uses one-minute event-time buckets with illustrative five-second provisional updates and corrections for late events. For example, at 20:15:10 wall-clock time Flink has vision for source interval 20:15:00–06 and publishes revision 1. Speech arrives a second later and adds “pasta” in revision 2. The API can use revision 1 if policy allows it, even if the next Flink recovery checkpoint is still 20 seconds away.
+**Flink timing.** The [live context timing example](#what-aggregation-window-and-flush-interval-should-flink-use-for-live-context) gives the six-second source interval and publication policy. Reporting has its own illustrative schedule: group playback events by minute and publish changed counts every five seconds, with corrections for late events.
 
 **Redis example.** In the key names below, the hash tag keeps the two keys for one feed epoch in the same cluster slot. Use UTC epoch milliseconds for scores, with readable times in the values for this example.
 
