@@ -56,6 +56,8 @@ Rehearsal guide for Jan’s interview. The [SceneBid README](../README.md) docum
     - [How many GPU workers would I need?](#how-many-gpu-workers-would-i-need)
   - **Live inference and scaling**
     - [How do I estimate scale for live TV?](#how-do-i-estimate-scale-for-live-tv)
+    - [How do the live TV estimates lead to the architecture?](#how-do-the-live-tv-estimates-lead-to-the-architecture)
+    - [When do I need ECS, Kafka, Flink, and Redis?](#when-do-i-need-ecs-kafka-flink-and-redis)
     - [How do I scale live channel analysis?](#how-do-i-scale-live-channel-analysis)
       - [What runs the live inference worker pool?](#what-runs-the-live-inference-worker-pool)
     - [Should Flink run the models?](#should-flink-run-the-models)
@@ -65,6 +67,7 @@ Rehearsal guide for Jan’s interview. The [SceneBid README](../README.md) docum
     - [How do VOD insertion and live break replacement differ?](#how-do-vod-insertion-and-live-break-replacement-differ)
     - [What if the selected creative cannot be stitched?](#what-if-the-selected-creative-cannot-be-stitched)
   - **Decision latency, auctions, and scene lookup**
+    - [What does the Go decision service decide?](#what-does-the-go-decision-service-decide)
     - [How do I meet the SSAI deadline during a traffic spike?](#how-do-i-meet-the-ssai-deadline-during-a-traffic-spike)
     - [How do I select a programmatic ad under a deadline?](#how-do-i-select-a-programmatic-ad-under-a-deadline)
     - [How do you identify the scene associated with the ad break?](#how-do-you-identify-the-scene-associated-with-the-ad-break)
@@ -118,7 +121,7 @@ flowchart TD
     H["Publisher live HLS"] --> ANALYSIS["Analyze channel"]
     ANALYSIS --> CONTEXT[("Timestamped context")]
 
-    PUB["Publisher player<br />or SSAI"] --> DECIDE["Ad decision service"]
+    PUB["Publisher player<br />or ad server/SSAI"] --> DECIDE["Ad decision service"]
     CONTEXT --> DECIDE
     DECIDE <--> DEMAND["Programmatic demand"]
     DECIDE --> PUB
@@ -129,7 +132,7 @@ flowchart TD
 Then expand the **publisher** box verbally or on the whiteboard:
 
 - **Player/SDK:** overlay opportunities and rendering.
-- **SSAI service:** video ad requests and manifest stitching.
+- **Publisher ad server/SSAI:** the ad server requests candidates and builds the final pod. SSAI stitches it into the manifest.
 
 And expand the **analysis** box only if needed:
 
@@ -146,7 +149,7 @@ This is still your README design. You’re just revealing it in layers.
 
 ## What should I say first?
 
-> “For this design, we continuously analyze the publisher’s live HLS feed once per channel and reuse timestamped scene context across viewers. Our Go service matches an ad opportunity to the relevant source content time. The publisher’s player requests and renders contextual overlays, and the publisher’s SSAI requests and stitches video ads into its HLS playback.”
+> “For this design, we continuously analyze the publisher’s live HLS feed once per channel and reuse timestamped scene context across viewers. Our Go service matches an ad opportunity to the relevant source content time. The publisher’s player requests and renders contextual overlays, and the publisher’s ad server requests candidates and builds the final pod, which SSAI stitches into HLS playback.”
 
 | Hello Interview step | What to cover |
 |---|---|
@@ -159,45 +162,50 @@ This is still your README design. You’re just revealing it in layers.
 
 ## What should I clarify and what are the minimum requirements?
 
-You already have a concrete scenario, so keep this short:
+```
+Q: Design a contextual ad platform for streaming video. It should understand what’s happening in a scene and show a relevant ad.
+```
 
-> “I’ll design an ad decision system for live linear TV. Publishers give us an HLS channel feed to analyze. They control the player and SSAI service. We’ll support two opportunities: a conventional video ad in an ad break, and an overlay during the program. Our demand is programmatic. Does that match the scope you have in mind?”
+Ask Jan six questions:
 
-Then ask the questions that most affect the design:
+1. **Scope.**
 
-> “Will the publisher provide the channel ID and the relevant position in the stream when requesting an ad? And for overlays, do we have an integration in the player that can render the ad?”
+- Should I start with live linear TV or VOD?
+- Are we serving overlays during the program, video ads in breaks, or both?
 
-If Jan doesn’t specify, state your assumptions and move on.
+2. **Ownership.**
+
+- For video ad breaks, should our service return eligible ad candidates, or should it assemble the final ad pod?
+- Does publisher own the video player, SSAI service, and ad server?
+
+3. **Timing.**
+
+- Can publisher send us the source content position for each opportunity?
+- How quickly does it need our answer?
+
+If Jan leaves those choices open, state the assumptions and move on:
+
+> “I’ll start with live linear TV design but add VOD later if we have time. We analyze the publisher’s HLS feed. The player SDK requests and renders overlays. For video ad breaks, we return eligible candidates to publisher’s ad server. It builds the final ad pod, and the publisher’s SSAI stitches it into playback. I assume open-auction demand for our candidates.”
+
+The publisher can also use direct campaigns and other deals when it fills the pod. For a live video break, the publisher maps the SCTE-35 cue to the source timeline and sends the channel, break ID, mapped start time, duration, and deadline. For an overlay, the SDK sends the channel and the source position the viewer is actually watching. If Jan chooses VOD, use a versioned asset and source offset, with preset cue points for breaks. [README publisher integrations](../README.md#scaling-scenebid-vod-and-live-linear-tv)
 
 ### Functional requirements
 
-Keep it to **three**:
-
-1. **Analyze live channels:** Continuously analyze each publisher’s HLS feed and produce timestamped contextual signals.
-2. **Make ad decisions:** For a publisher’s ad opportunity, use the relevant context and programmatic demand to choose an eligible ad.
-3. **Support both formats:** Return a linear ad for an ad break or an overlay ad for display during the program.
-
-That’s enough to drive the whole architecture.
+1. **Analyze live channels.** Continuously analyze each publisher’s HLS feed and produce timestamped scene context.
+2. **Serve overlays.** Match the player’s source position to the scene and return an eligible overlay decision or no-fill.
+3. **Support video ad breaks.** Use eligible pre-break context and the break’s constraints to return video ad candidates to the publisher’s ad server, or no-fill. The publisher selects and stitches the final pod.
 
 ### Non-functional requirements
 
-Again, keep it to **three**:
-
-1. **Low-latency decisions:** Return an ad within the publisher’s deadline. I’d propose a target such as **p99 under 200 ms**, then ask Jan whether that fits the scenario. It’s an interview assumption, not a Kontext SLA.
-2. **Correct, timely context:** Match the ad request to the right channel and content time; don’t use stale or mismatched context.
-3. **Availability at scale:** Keep serving through failures and handle large, synchronized spikes when many viewers reach an ad break.
-
-A useful sentence:
-
-> “I’ll prioritize returning a safe, timely decision over waiting indefinitely for perfect context or every bid.”
-
-That means a fallback or no-ad response is sometimes the correct outcome.
+1. **Meet the publisher’s deadline.** Return a usable response, including no-fill when appropriate. Start with an illustrative target of **p99 under 200 ms** for the decision API and confirm the actual deadline with Jan.
+2. **Use the right scene.** A viewer watching ten minutes behind should get context for the scene on screen. Use the mapped source position and check that the context is still eligible for the opportunity.
+3. **Keep serving during spikes and failures.** High availability. A popular break can trigger many ad calls at once. If a dependency fails or demand arrives too late, return the agreed fallback or no-fill in time for the publisher to keep playback going.
 
 ### Capacity estimation
 
-Say exactly what you proposed:
+> “I’ll sketch the design first, then size the parts where the numbers matter. Channel count drives analysis capacity. Concurrent viewers and synchronized breaks drive decision traffic.”
 
-> “I’d like to skip detailed capacity estimates upfront and do the math later if it affects a specific design decision—for example, how many analysis workers we need or how much ad-request traffic a live break creates.”
+[Live TV scale example](#how-do-i-estimate-scale-for-live-tv)
 
 ---
 
@@ -217,7 +225,7 @@ For live, preserve the source timeline in the first three records. For VOD, use 
 
 ## What APIs and system interfaces map to the core entities for live TV and VOD?
 
-> “I’d use the same decision interfaces for both designs. The player SDK requests an overlay for its current content position, and publisher SSAI requests video ads for a break. Live requests identify a channel, feed epoch, and mapped source time. VOD requests identify an asset version and a source offset. Both return a decision ID that we can join to playback events.”
+> “I’d use the same decision interfaces for both designs. The player SDK requests an overlay for its current content position, and the publisher’s ad server requests video candidates for a break. Live requests identify a channel, feed epoch, and mapped source time. VOD requests identify an asset version and a source offset. The overlay response includes a decision ID. For video, correlate the candidate response and break IDs with the publisher’s final selection and playback events.”
 
 The endpoint names and payloads below are illustrative. The publisher owns playback and stitching.
 
@@ -226,7 +234,7 @@ The endpoint names and payloads below are illustrative. The publisher owns playb
 | Publisher supplies content for analysis | Content reference | Register an HLS feed for `cook1/e9` with its source timeline mapping | Supply an MP4 or discover it from MRSS as `pasta42/v3` | A registered feed or asset version gives the analysis pipeline a stable identity for publishing scenes. |
 | Internal context lookup by the decision service | Content reference, scene | `cook1/e9 @ 20:15:04Z` in source time, or an eligible pre-break range | `pasta42/v3 @ 12400 ms` in source time, or an eligible pre-cue range | A matching scene ID, interval, tags, safety signals, and revision, or no eligible context. Both decision paths reuse this lookup. |
 | `POST /v1/overlay-decisions` from the player SDK | Content reference, opportunity, decision | `session=s7, opportunity=o42, cook1/e9, content_utc=20:15:04Z` | `session=s7, opportunity=o42, pasta42/v3, content_ms=12400` | Decision ID, renderable creative, and validity interval on the source timeline, or no-fill. The SDK checks the playhead before rendering. |
-| `POST /v1/video-ad-decisions` from publisher SSAI | Content reference, break opportunity, decision | `break=b77, cook1/e9, break_utc=20:15:14Z, duration_s=60` from a mapped SCTE-35 break | `break=b77, pasta42/v3, cue_ms=120000, duration_s=60` from a preset cue | The request includes the deadline and slot constraints. Return a decision ID and an ordered selection in VAST or the agreed format, or no-fill. SSAI stitches ready ads or applies its fallback. |
+| `POST /v1/video-ad-candidates` from publisher ad server/SSAI | Content reference, break opportunity, candidate response | `break=b77, cook1/e9, break_utc=20:15:14Z, duration_s=60` from a mapped SCTE-35 break | `break=b77, pasta42/v3, cue_ms=120000, duration_s=60` from a preset cue | The request includes the deadline and slot constraints. Return a response ID and eligible candidates with VAST markup or references, or no-bid. The publisher’s ad server orders the final pod and SSAI stitches it. |
 | `POST /v1/playback-events` from the agreed publisher integration | Decision, playback event | `event_id=evt9, session=s7, decision=d1, slot=2, type=complete` | Same event contract for a VOD decision | Acknowledge the event and deduplicate by its stable identity. The decision ID joins observed playback to the original selection. |
 
 - **Live TV.** A viewer watching the 20:15:04 scene might make the request at 20:25:04. The publisher sends the scene’s source time, 20:15:04, so the lookup finds the cooking scene.
@@ -305,7 +313,7 @@ The endpoint names and payloads below are illustrative. The publisher owns playb
 }
 ```
 
-#### `POST /v1/video-ad-decisions`
+#### `POST /v1/video-ad-candidates`
 
 **Live TV request**
 
@@ -334,21 +342,23 @@ The endpoint names and payloads below are illustrative. The publisher owns playb
 
 ```json
 {
-  "status": "filled",
-  "decision_id": "d-video-live",
+  "status": "candidates",
   "break_id": "b77",
-  "ads": [
+  "response_id": "d-video-live",
+  "candidates": [
     {
-      "slot": 1,
       "creative_id": "cookware-30",
       "duration_s": 30,
-      "vast_url": "https://ads.example.com/vast/d-video-live/1"
+      "vast_url": "https://ads.example.com/vast/d-video-live/1",
+      "advertiser_domain": "cookware.example",
+      "price_cpm": 30
     },
     {
-      "slot": 2,
       "creative_id": "grocery-30",
       "duration_s": 30,
-      "vast_url": "https://ads.example.com/vast/d-video-live/2"
+      "vast_url": "https://ads.example.com/vast/d-video-live/2",
+      "advertiser_domain": "grocery.example",
+      "price_cpm": 24
     }
   ]
 }
@@ -381,29 +391,31 @@ The endpoint names and payloads below are illustrative. The publisher owns playb
 
 ```json
 {
-  "status": "filled",
-  "decision_id": "d-video-vod",
+  "status": "candidates",
   "break_id": "b77",
-  "ads": [
+  "response_id": "d-video-vod",
+  "candidates": [
     {
-      "slot": 1,
       "creative_id": "cookware-30",
       "duration_s": 30,
-      "vast_url": "https://ads.example.com/vast/d-video-vod/1"
+      "vast_url": "https://ads.example.com/vast/d-video-vod/1",
+      "advertiser_domain": "cookware.example",
+      "price_cpm": 30
     },
     {
-      "slot": 2,
       "creative_id": "grocery-30",
       "duration_s": 30,
-      "vast_url": "https://ads.example.com/vast/d-video-vod/2"
+      "vast_url": "https://ads.example.com/vast/d-video-vod/2",
+      "advertiser_domain": "grocery.example",
+      "price_cpm": 24
     }
   ]
 }
 ```
 
-The VOD cue is an asset offset. The deadline is a wall-clock cutoff in both designs. In this example, each VAST URL addresses one selected ad. The publisher integration could also agree on a single pod-level VAST response.
+The VOD cue is an asset offset. The deadline is a wall-clock cutoff in both designs. In this example, each VAST URL addresses one candidate. The publisher’s ad server returns the final ordered pod to its SSAI workflow.
 
-Either decision API can return HTTP 200 with a no-fill outcome when there is no eligible ad before the cutoff. The player skips the overlay or SSAI applies the publisher’s fallback.
+When there is no eligible ad before the cutoff, the overlay API can return no-fill and the player skips the overlay. The video candidate API can return no-bid with an empty candidate list. The publisher can still fill the break from its other demand or apply its fallback.
 
 **Example no-fill response**
 
@@ -450,11 +462,11 @@ Use the first sequence diagram. The player SDK requests a decision for the curre
 
 ## How does the cooking scene inform an SCTE-35 break?
 
-Use the second sequence diagram. Publisher SSAI supplies the break position and Go looks up eligible pre-break context before asking demand. [README SCTE-35 break sequence diagram](../README.md#follow-one-cooking-scene-through-the-whole-system)
+Use the second sequence diagram. Publisher SSAI supplies the break position to its ad server, which requests candidates. Go looks up eligible pre-break context before asking demand. [README SCTE-35 break sequence diagram](../README.md#follow-one-cooking-scene-through-the-whole-system)
 
 ## How does the OpenRTB bid flow work for CTV?
 
-Trace the opportunity from publisher SSAI to Go, the SSP, and DSPs. Then trace the selected video ads back to SSAI. [README OpenRTB CTV bid flow](../README.md#openrtb-bid-flow-for-ctv)
+Trace the break from SSAI to the publisher’s ad server, then the candidate request from that ad server to Go, the SSP, and DSPs. Then trace the candidates back to the publisher’s ad server and the final ordered pod from there to SSAI. [README OpenRTB CTV bid flow](../README.md#openrtb-bid-flow-for-ctv)
 
 ## What does a CTV OpenRTB bid request look like?
 
@@ -479,7 +491,7 @@ Use cooking-channel bid request to explain how a PMP deal floor differs from the
 | Caller | Sample input | Sample output and caller action |
 |---|---|---|
 | Publisher player SDK | `session=s7, channel=cook1, epoch=e9, content_utc=20:15:04Z, format=overlay`. For VOD use `asset=pasta42, version=v3, content_ms=12400`. | `decision=d1, creative=pan-overlay, valid_until=20:15:09Z` or no-fill. SDK checks the playback position again before rendering. |
-| Publisher SSAI | `break=b77, channel=cook1, epoch=e9, break_utc=20:15:14Z, duration_s=60, deadline=…`. For VOD send the asset version and preset cue time. | Ordered video selection with durations and VAST or equivalent agreed response, or no-fill. SSAI stitches ready media into the playback manifest and applies its fallback. |
+| Publisher ad server/SSAI | `break=b77, channel=cook1, epoch=e9, break_utc=20:15:14Z, duration_s=60, deadline=…`. For VOD send the asset version and preset cue time. | Eligible video candidates with durations and VAST references, or no-bid. The publisher’s ad server selects and orders the final pod, and SSAI stitches it. |
 
 The SDK can ask at publisher-approved overlay opportunities, or prefetch opportunity windows from Kontext and request a decision shortly before the viewer reaches one. Recheck the window on seek, pause/resume, or scene change. Use a stable opportunity ID so a retry can return the same decision within its validity period.
 
@@ -487,7 +499,7 @@ The SDK can ask at publisher-approved overlay opportunities, or prefetch opportu
 
 Start with the chef making pasta. The HLS worker gets the relevant frames and audio, and the context pipeline publishes a timed interval tagged cooking, pasta, and cookware. The player can request an eligible overlay for that interval. The SDK checks that the scene still applies when the creative is ready, particularly after a seek or pause.
 
-When the publisher’s SSAI detects a subsequent SCTE-35 break, it requests video demand with a mapped break time, duration, and deadline. Go looks up recent program context, asks eligible demand, and returns a selection or no-fill. SSAI stitches the selected video and the player or publisher reports creative-level playback. For VOD, use the same calls with asset offsets and a publisher-defined cue. [Both cooking sequence diagrams](../README.md#follow-one-cooking-scene-through-the-whole-system)
+When the publisher’s SSAI detects a subsequent SCTE-35 break, it requests video demand with a mapped break time, duration, and deadline. Go looks up recent program context, asks eligible demand, and returns candidates or no-bid. The publisher’s ad server builds the pod and SSAI stitches it and the player or publisher reports creative-level playback. For VOD, use the same calls with asset offsets and a publisher-defined cue. [Both cooking sequence diagrams](../README.md#follow-one-cooking-scene-through-the-whole-system)
 
 ## What goes into and comes out of each live TV step?
 
@@ -780,7 +792,7 @@ Example: analyze every **six seconds**.
 
 ### Longer windows
 
-Example: analyze **two consecutive six-second `.ts` segments** as one roughly **12-second** window when a sentence or action spans the boundary.
+Example: analyze **two consecutive six-second** `.ts` **segments** as one roughly **12-second** window when a sentence or action spans the boundary.
 
 **Advantages:**
 
@@ -1531,6 +1543,41 @@ Poll one lower-resolution variant per channel, for example 640×360, twice per m
 
 The 250 ms timeout covers the decision call. The publisher needs separate time for media readiness and stitching. Estimate measurement traffic independently from decision QPS. [Live polling cadence](#how-often-should-i-analyze-the-live-hls-feed) · [Sports burst and failover](#how-do-i-handle-super-bowl-traffic-and-failures) · [README capacity and tradeoffs](../README.md#capacity-and-tradeoffs)
 
+## How do the live TV estimates lead to the architecture?
+
+> “I’d draw the simple flow first. Then I’d size the two sides separately. Ten thousand feeds drive the analysis work. Ten million viewers drive the ad calls. Those numbers tell me where to add workers, where to buffer results, and where to cache them.”
+
+Once the basic flow is on the board, use the [scale estimates](#how-do-i-estimate-scale-for-live-tv) to expand it one step at a time:
+
+| What the estimate tells me | What I’d add to the sketch and why |
+|---|---|
+| **10K feeds, ~330 playlist polls/s, ~1,700 new segments/s.** | **CPU ECS ingest workers.** One always-running service polls playlists and uses FFmpeg to decode and timestamp segments. Divide channels across tasks. If a task can sustain an illustrative 50 segments/s at the deadline, 1,700 ÷ 50 gives about 34 tasks before adding room for bursts and failures. |
+| **~1,700 segments/s into each model path**, assuming every segment gets speech and vision analysis. | **Separate speech and vision ECS services.** Keep models loaded so each new segment can start promptly. If testing gives 20 vision segments/s per GPU, that’s about 85 GPUs before extra capacity. Measure speech separately. Use CPUs for speech if they meet the deadline at acceptable cost. The rate sizes the pool. Continuous work and tight deadlines favor long-running services. |
+| **~3,300 observations/s** if each segment produces one speech and one vision record. | **Kafka.** If Flink stops for a minute, roughly 200,000 observations can wait in Kafka and be replayed after it restarts. Use a publisher, channel, and feed-epoch key so records for the same feed travel together. This is the reason to add a durable buffer even if the raw write rate could fit on a simpler system. |
+| **Speech and vision can finish at different times across 10K feeds.** | **Flink.** Suppose vision says “cookware” first and the transcript adds “pasta” a second later. Flink groups them by feed and source time, publishes ready context, and updates that same window when speech arrives. Use it when we need this running join, late updates, and recovery from saved progress. A simple worker can handle an initial version. |
+| **50K decision calls/s on average, 500K/s initial peak, p99 under 200 ms as an API target.** | **Redis plus a separate Go serving tier.** Store recent scene windows so Go can look up a channel and source time quickly. At a big break, 1,000 requests on one Go instance can share one read for the same scene, while still applying each request’s ad rules. Load-test Go, Redis, and partner limits separately. Bidding and response time also have to fit inside the API budget. |
+
+The task and GPU counts are illustrative benchmark results for sizing practice. Draw the full live diagram if Jan wants to see how the pieces connect. Otherwise, add the boxes for the part he wants to explore and keep the publisher branches visible. [Opening sketch](#what-should-i-draw-first) · [README live architecture](../README.md#live-linear-tv-analyze-each-channel-feed-continuously)
+
+## When do I need ECS, Kafka, Flink, and Redis?
+
+> “I’d start with a continuously running worker, Go, and an indexed PostgreSQL table. I’d add each component when it solves a measured problem. Channels drive analysis load. Viewers drive ad calls. Those two numbers can grow independently.”
+
+Here are three **interview scenarios**, using six-second segments, two observations per segment, and three ad calls per viewer per ten minutes. The tiers are examples to test, with no automatic cutoff between them.
+
+| Scenario | Analysis load | Decision traffic, average / 10× peak | What I’d try first |
+|---|---:|---:|---|
+| 10 FAST channels, 10K concurrent viewers | ~2 segments/s, ~3 observations/s | 50/s / 500/s | One always-running CPU process or ECS task, with a warm model process if needed. Join results in the worker and write context to PostgreSQL. |
+| 100 channels, 100K concurrent viewers | ~17 segments/s, ~33 observations/s | 500/s / 5K/s | Replicate ingest and model workers as needed. Keep a simple join. Try a short cache in each Go instance first, or shared Redis if database reads or cache consistency become a problem. Add a durable queue if work must survive a process restart. |
+| 10K channels, 10M concurrent viewers | ~1,700 segments/s, ~3,300 observations/s | 50K/s / 500K/s | Benchmark CPU and model pools separately. Test Kafka and Flink if replay and late-result handling are needed. Test Redis plus per-instance caching for the read bursts. |
+
+### What limits should I actually measure?
+
+- **CPU and GPU workers.** ECS runs tasks. The practical limit depends on the machine, model, and deadline. If a CPU task can keep up with 50 segments/s under burst testing, that’s roughly 300 feeds at six seconds per segment before allowing for failures. If a GPU sustains 20 vision segments/s, that’s about 120 feeds per GPU before spare capacity. A pilot of ten feeds might still need a GPU if the chosen model is too slow on CPU. At fleet scale separately check AWS task, instance, and accelerator quotas and how fast you can add capacity. [AWS ECS quotas](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/service-quotas.html)
+- **Kafka.** Add it when multiple consumers need to independently reread results, or when a consumer outage must not lose observations. Start with direct writes, or a managed work queue such as SQS for a single processing pipeline that needs durable handoff. At 3,300 observations/s and 1 KB each, the input is about 3.3 MB/s before replication. Test broker disk and network, retention, and how quickly the busiest partition catches up after an outage. The 500K ad calls/s do not go through this observation topic.
+- **Flink.** Start by collecting speech and vision for each segment in the ingest worker, with a deadline for the slow result. Add Flink when results arrive independently and you need to update old windows, keep unfinished joins across restarts, or catch up in parallel. Even 100 feeds might justify it if those recovery requirements matter. Test with late speech and an unavailable worker. If the job processes 4K observations/s while 3.3K/s still arrive, it clears only 700 queued records/s. Check whether that is fast enough for the product. [Apache Flink on latency and throughput](https://flink.apache.org/2022/05/18/getting-into-low-latency-gears-apache-flink-part-one/)
+- **Redis.** Start with indexed PostgreSQL lookups or a short cache inside Go. Add shared Redis when repeated reads miss your lookup latency budget or multiple Go instances need the same rapidly changing context. Suppose 500K decision calls/s use one context lookup each and an in-process cache serves 95%. The remaining lookup rate is 25K/s, before counting individual Redis commands per lookup. Load-test that rate with the busiest channel, realistic record sizes, writes, and failover. A single Redis shard can hit limits on memory, CPU, or network. Viewer count alone cannot tell you which one.
+
 ## How do I scale live channel analysis?
 
 Live TV differs because each channel keeps producing media. You can’t just let the backlog grow until tomorrow.
@@ -1642,7 +1689,7 @@ sequenceDiagram
     end
     P->>S: 3. Start session or refresh playback playlist
     S->>A: 4. Request ads for the upcoming break
-    Note over A: Apply campaign rules, gather eligible demand, assemble pod
+    Note over A: Combine direct demand with candidates from Go and other sources, then assemble pod
     A-->>S: Ordered VAST ads with inline creatives or wrappers
     Note over S: Resolve wrappers and save media and event URLs
     S->>M: 5. Check creative readiness
@@ -1844,6 +1891,16 @@ A **creative** is the ad itself. Say a cookware ad wins a 30-second slot, but it
 2. **Use a ready replacement.** If there’s time, take the next eligible, compatible ad. If there isn’t, publisher SSAI can use a prepared house ad, a slate (a filler clip), or the original break content, depending on its policy.
 3. **Record the reason.** Log “ad won, media missing” against the creative and decision IDs. That explains why a winning ad never played. [README VAST example](../README.md#vast-response)
 
+## What does the Go decision service decide?
+
+> “For a video break, Go decides which scene context to share, which demand partners to ask, how long to wait, and which bids are eligible to send back. The publisher’s ad server chooses and orders the final pod, and SSAI stitches it.”
+
+- **Context.** Match the VOD cue or live break to source content time. Use context that is available by the deadline and permitted to share.
+- **Routing.** Enrich the request and send it to approved demand partners within the time budget.
+- **Eligibility.** Check timely bids against format, duration, price floors, and publisher policy. Return the eligible candidates with VAST markup or references, or return no-bid.
+
+If the publisher delegates an auction across Go’s demand, Go can choose a candidate or shortlist under the agreed rules. For an overlay, Go can choose the ad for that placement. The local SceneBid demo does this with simulated demand. [Who assembles the pod?](#who-assembles-the-pod)
+
 ## How do I meet the SSAI deadline during a traffic spike?
 
 > “Start with when the publisher needs the stitched playlist. Give our ad decision its own cutoff and leave the publisher enough time to prepare the ad or choose a fallback.”
@@ -1859,11 +1916,11 @@ Suppose SSAI gives our Go service **150 ms**. Here’s one possible budget:
 
 - If one partner responds at 70 ms and another misses the cutoff, use the eligible bid that arrived if the auction rules allow it.
 - If 1,000 callers on one server need the same scene, share one Redis read. Apply viewer and campaign rules to each request as needed.
-- If no eligible ad arrives in time, return **no-fill**. That tells SSAI to use its own fallback, such as slate. If SSAI retries the same break for the same session, use the same request ID so the retry can reuse a valid decision. [Super Bowl failure scenarios](#how-do-i-handle-super-bowl-traffic-and-failures)
+- If no eligible ad arrives in time, return **no-bid**. The publisher can still fill the break from other demand or use its fallback, such as slate. If SSAI retries the same break for the same session, use the same request ID so the retry can reuse a valid decision. [Super Bowl failure scenarios](#how-do-i-handle-super-bowl-traffic-and-failures)
 
 ## How do I select a programmatic ad under a deadline?
 
-> “I’d check which ads can actually run, then choose among the eligible bids we received before the cutoff.”
+> “For video, I’d return the bids that can actually run and arrived before the cutoff. The publisher’s ad server chooses among those bids and its other demand.”
 
 Suppose there is one **15-second** opening after a cooking scene. These bids are illustrative. **CPM** is the price per thousand impressions.
 
@@ -1915,28 +1972,18 @@ Also, the last item before a break could be a promo or ad rather than program co
 
 ## Who assembles the pod?
 
-**Short answer:** It depends on the integration. For the interview, state one assumption clearly.
+> “For this design, I’ll assume the publisher’s ad server owns the final pod. Go supplies timestamped scene context and brings back eligible programmatic candidates. The ad server combines those candidates with its other demand, and SSAI stitches the ordered pod. Does that match the role you want Kontext to play?”
 
-A **pod** is the ordered set of ads selected for the break. For your README example, you can say:
-
-> “For this example, the SSP runs the demand auction and assembles the selected ads for the 120-second break. Our decision service validates and returns the result to the publisher’s SSAI service, which prepares and stitches the ads into the manifest.”
-
-The roles would be:
-
-| Component | Responsibility in this example |
+| Component | What it decides or does |
 |---|---|
-| **Publisher SSAI** | Identifies the break, requests ads, and inserts selected ads into the manifest. |
-| **Kontext decision service** | Retrieves scene context, sends the opportunity to demand, applies agreed checks, and returns the result. |
-| **SSP** | In this assumed integration, evaluates demand responses and assembles a pod subject to its auction and pod rules. |
-| **DSPs** | Decide whether to bid and return eligible creatives and prices. |
+| **Go service** | Matches the source time to eligible context, decides what it can share, routes requests to approved demand partners, enforces deadlines, and filters responses by format, duration, floor, and policy. Returns eligible candidates or no-bid. |
+| **SSP and DSPs** | DSPs decide whether and how much to bid. The SSP applies its own auction rules and returns bids or auction results. |
+| **Publisher ad server** | Chooses and orders the final pod across programmatic candidates, direct campaigns, and other demand, applying break-wide rules. |
+| **Publisher SSAI** | Detects the break, requests the pod from the ad server, and prepares and stitches the selected media into the manifest. |
 
-Other arrangements are possible: the publisher’s ad server, Kontext, or the SSAI workflow may assemble some or all of the pod.
+For a 60-second break after a cooking scene, Go might return a 30-second cookware bid at $30 CPM and a 15-second grocery bid at $24 CPM. If the publisher has committed the first 30 seconds to a direct cookware campaign and enforces competitor separation, the grocery bid may fit alongside another eligible 15-second ad. Returning both candidates gives the publisher that option. If Go is delegated an auction across its own demand, it can return a winner or shortlist under the agreed contract.
 
-**What to say if Jan challenges you:**
-
-> “Pod ownership is an integration choice. I’m assuming the SSP assembles it here. If the publisher’s ad server owns pod construction, Kontext can return eligible ads or bids in the format that service expects.”
-
-That also affects **who can guarantee competitive separation**, which matters when [enforcing competitive separation](#how-do-you-prevent-two-competitors-in-the-same-pod).
+In the SceneBid demo, Go selects the overlay from simulated demand. The interview design assumes a publisher-owned video pod. Owning the player and SSAI does not establish who owns ad selection, so confirm that allocation with Jan.
 
 ## What if one ad is only 15 seconds?
 
@@ -1974,7 +2021,7 @@ OpenRTB 2.6 supports dynamic pod information such as total pod duration and maxi
 
 ## What if the pod is partially filled?
 
-**Short answer:** The publisher’s SSAI service applies the publisher’s agreed underfill policy. Kontext should return its result or no-fill in time for that fallback.
+**Short answer:** The publisher’s SSAI service applies the publisher’s agreed underfill policy. Go should return eligible candidates or no-bid in time for the publisher to apply that fallback.
 
 Continuing the example, suppose 105 seconds of ads are available for a 120-second break. The remaining 15 seconds might be filled with:
 
@@ -1987,7 +2034,7 @@ The exact behavior depends on whether this live workflow is replacing existing b
 
 **What to say to Jan:**
 
-> “I’d return the available valid ads or no-fill before the publisher’s deadline. The publisher’s SSAI service handles the remaining time according to its underfill policy—such as slate, a promo, or underlying break content. I’d clarify whether partial pods are accepted and who owns fallback.”
+> “I’d return available eligible candidates or no-bid before the publisher’s deadline. The publisher’s SSAI service handles the remaining time according to its underfill policy—such as slate, a promo, or underlying break content. I’d clarify whether partial pods are accepted and who owns fallback.”
 
 For a live channel, preserving playback continuity and the scheduled break behavior is more important than waiting indefinitely to fill every second.
 
@@ -2373,8 +2420,8 @@ At an illustrative **500K playback events/s**, 256 partitions average about **2K
 
 > “I keep a short timeline of what was on each channel. Redis holds the start and end times and a few tags for each window. The same timeline can serve every viewer of that feed.”
 
-- **`p1:cook1:e9` identifies the feed.** `p1` is publisher 1, `cook1` is its cooking channel, and `e9` is feed epoch 9. An **epoch** identifies one generation of the source timeline. If the feed restarts and its timestamps reset, use a new epoch so a request for the new timeline cannot accidentally read an old scene.
-- **`w104` identifies one context window.** In this example it covers segment 104. It stays the same when late speech results update the window. Its version changes from 1 to 2.
+- `p1:cook1:e9` **identifies the feed.** `p1` is publisher 1, `cook1` is its cooking channel, and `e9` is feed epoch 9. An **epoch** identifies one generation of the source timeline. If the feed restarts and its timestamps reset, use a new epoch so a request for the new timeline cannot accidentally read an old scene.
+- `w104` **identifies one context window.** In this example it covers segment 104. It stays the same when late speech results update the window. Its version changes from 1 to 2.
 - **The two Redis keys work together.** `ctx:{p1:cook1:e9}:starts` is a sorted set, a list ordered here by start time in UTC epoch milliseconds. `ctx:{p1:cook1:e9}:windows` is a hash, a lookup table from window ID to its record. The braces keep both keys on the same Redis Cluster slot so they can be updated together. [Redis Cluster hash tags](https://redis.io/docs/latest/management/scaling/)
 
 Example sorted set, with times shown in UTC for readability:
@@ -2402,7 +2449,7 @@ For an **overlay** request at `20:15:04Z`, find the latest start at or before th
 1. **Get the break position.** Publisher SSAI asks for two 15-second ads for break `b77` on `p1:cook1:e9`. Suppose it starts at `20:15:18Z` in source time. A delayed viewer can reach it later. The lookup still uses `20:15:18Z`.
 2. **Look back for recent program context.** Suppose the agreed rule is to use the latest eligible program window overlapping the **12 seconds before the break**, from `20:15:06Z` up to but excluding `20:15:18Z`. Read the window IDs from the sorted set by start time, newest first, then fetch their records. For a range that starts mid-window, also check the window starting just before the lower bound for overlap. [Redis sorted-set range queries](https://redis.io/docs/latest/commands/zrange/)
 3. **Pick the eligible window.** `w106` is newer but it’s a promo with unknown safety. Skip it under this example policy. `w105` is eligible and supplies `tomato` and `cookware`. `w104` ended at the lookback boundary and is outside the range.
-4. **Request and return ads.** Go uses the context tags, duration constraints, and publisher rules to ask demand for eligible video ads. Several viewers can reuse the same cached window. Their decisions may differ based on campaign and viewer rules. Go returns eligible ads or no-fill to the publisher’s SSAI, which handles stitching. If `w105` has yet to arrive by the deadline, use the agreed generic fallback or no-fill.
+4. **Request and return ads.** Go uses the context tags, duration constraints, and publisher rules to ask demand for eligible video ads. Several viewers can reuse the same cached window. Their decisions may differ based on campaign and viewer rules. Go returns eligible candidates or no-bid to the publisher’s ad server. The ad server builds the final pod and SSAI handles stitching. If `w105` has yet to arrive by the deadline, use the agreed generic fallback or no-fill.
 
 The **12-second lookback** says how far before the break we’re willing to look. The **Redis retention period** says how far back in the feed the cache can answer at all. A viewer who is 10 minutes behind can still use a 12-second lookback around their delayed break if those windows are still cached.
 
@@ -2419,6 +2466,14 @@ Prune the index entry and its matching record together when the window ends befo
 ### What shard keys should I use and why?
 
 > “A shard is one slice of the data or work. I use a key that keeps records together when they need to be read or combined together. I split high-volume work where the pieces can be processed independently.”
+
+**Choose grouping keys from day one. Add physical shards when you need them.** Use `publisher:channel:epoch` in a single database or worker so a cooking feed’s results stay separate from other feeds. In Kafka, choose the partition key when you first create the producer. In Flink, choose the grouping key when you first write the join. Those choices are useful even on a tiny deployment.
+
+- **At 10 channels**, one worker can keep ten separate groups in memory. Store the feed key in PostgreSQL and index it. You can do this with one primary database.
+- **At 100 channels**, split feeds among ingest tasks if one task misses the freshness deadline. For example, assign half the feeds to each of two workers using the feed key. Keep one database while its reads and writes meet the target.
+- **At 10K channels**, test distributed analysis and serving, then split the component that fails the test. Add Kafka partitions if a busy group of partitions cannot catch up and the keys can be spread across more consumers. Add Redis shards when a single primary cannot meet the memory or latency budget after caching repeated reads. Shard PostgreSQL only if its write or storage limits are still a problem after indexing, caching, and batching.
+
+For example, suppose the Redis load test passes at 25K lookups/s spread across channels, but fails when one sports feed gets most of those reads. Cache that shared scene near Go first. Splitting unrelated feeds across more Redis shards still leaves that sports feed’s key together.
 
 | System | Shard or grouping key | Why and example |
 |---|---|---|
@@ -2471,10 +2526,10 @@ Alert on the **age of the oldest unread record** and the time needed to catch up
 
 ## How do I close the interview in sixty seconds?
 
-> “For a 120-second live break, the publisher’s SSAI service sends us the channel, break position, duration, constraints, and deadline. We map the break to the same timeline as our analysis and retrieve the agreed pre-break context.
+> “For a 120-second live break, the publisher’s ad server sends us the channel, break position, duration, constraints, and deadline. We map the break to the same timeline as our analysis and retrieve the agreed pre-break context.
 >
-> In this example, our service sends the contextual opportunity to an SSP, which assembles an eligible pod under its auction rules. A 15-second ad is valid if allowed, but the total pod must respect the break duration and maximum number of ads. The pod owner also applies advertiser and competitive-separation rules.
+> Our service sends the contextual opportunity to an SSP and returns eligible candidates to the publisher’s ad server. The ad server combines them with other demand and assembles the final pod under the break’s duration, maximum ad count, and competitive-separation rules.
 >
-> If demand times out or the pod is underfilled, we return the valid result or no-fill by the deadline, and the publisher’s SSAI service applies its fallback policy.
+> If demand times out, we return any eligible candidates or no-bid by the deadline. The publisher’s ad server can use other demand, and SSAI stitches the resulting pod and applies the publisher’s fallback if needed.
 >
 > Finally, we track playback separately from the decision. The player or SSAI integration fires VAST tracking beacons for the applicable events, so an ad that was selected but never played doesn’t count as a played impression.”

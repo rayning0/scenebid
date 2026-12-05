@@ -406,10 +406,10 @@ Install Python dependencies from `analysis-worker/requirements.txt` and ensure `
 
 The SceneBid demo analyzes one local video and serves a small set of simulated campaigns. But these diagrams below show proposed publisher integrations to scale SceneBid on AWS. Capacity figures below are design assumptions.
 
-Assume publishers control both their own SSAI services and video players. We could expand to 2 different integrations with publishers, for both VOD and live linear TV:
+In this proposal, the publisher controls playback and final video pod selection. The diagrams combine the publisher’s ad server and SSAI in one box. The ad server selects and orders the ads, and SSAI prepares and stitches the pod into the HLS manifest.
 
 1. Publisher players (through SDKs) may call our Go ad decisioning service to get contextual ad overlay opportunities/ad decisions to show in their players.
-2. Publisher SSAI services may also call our Go ad decisioning service to get video ads to stitch into a publisher's HLS manifest. For VOD, it's for cue points preset by the publisher. For live linear TV, it's for SCTE-35 ad breaks.
+2. The publisher’s ad server requests contextual video ad candidates from Go for preset VOD cue points or SCTE-35-signaled live breaks. It combines the candidates with direct campaigns and other demand before handing the final pod to SSAI.
 
 ### VOD: Analyze once, serve many viewers
 
@@ -430,9 +430,9 @@ flowchart TD
     A -->|bid request| B["SSP/DSP demand"]
     B -->|bid response| A
 
-    ORIGIN["Publisher VOD origin: HLS"] --> SSAI["Publisher SSAI service"]
-    SSAI -->|video request| A
-    A -->|video response| SSAI
+    ORIGIN["Publisher VOD origin: HLS"] --> SSAI["Publisher ad server/SSAI"]
+    SSAI -->|candidate request| A
+    A -->|eligible candidates| SSAI
     SSAI -->|stitched manifest| PLAYER["Publisher player:<br/>contextual overlay"]
     PLAYER -->|overlay request| A
     A -->|overlay decision| PLAYER
@@ -469,18 +469,18 @@ AWS Batch is the starting point for offline jobs. Compare managed inference with
 | Caller         | Example request                                                                      | What the publisher does with the result                                         |
 | -------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------- |
 | Player SDK     | Ask for an overlay at 12:10 in `pasta42/v3`.                                         | Show the selected overlay while the pasta scene is still playing.               |
-| Publisher SSAI | Ask for video ads for the publisher’s preset cue point at 12:30 in the same version. | Insert the selected video ads into its HLS playlist and serve it to the player. |
+| Publisher ad server/SSAI | Ask for candidates for the preset cue point at 12:30 in the same asset version. | The ad server builds the final pod, and SSAI stitches it into HLS. |
 
-The Go decision API looks up the relevant scene on the exact asset version, checks publisher and slot rules, and can send an OpenRTB request to eligible demand partners. If context or eligible demand is unavailable by the deadline, Go returns **no-fill**, meaning it selected no ad. Run Go behind a load balancer so playback requests can scale independently of offline analysis. [CTV bid flow](#openrtb-bid-flow-for-ctv)
+Go looks up the scene on the exact asset version. For a video break, it decides which context is relevant and shareable, which approved partners to call, when to stop waiting, and which bids meet the requested format, duration, floor, and policy. It returns eligible candidates or no-bid by the publisher’s deadline. For overlays, Go can return an overlay decision or no-fill. Run Go behind a load balancer so requests can scale independently of offline analysis. [CTV bid flow](#openrtb-bid-flow-for-ctv)
 
 **Playback measurement.** Publish impression, completion, click, and error events to Kafka. Flink groups them for reporting and writes the results to S3. For example, if a viewer leaves after the first ad, the second ad can be selected without producing a playback event. Retain distinct decision and playback records, count duplicate events once, and allow late reports to update totals. [Apache Kafka](https://kafka.apache.org/intro/) · [Apache Flink](https://flink.apache.org/)
 
 ### Live linear TV: Analyze each channel feed continuously
 
 ```mermaid
-%%{init: {"flowchart": {"wrappingWidth": 180}}}%%
+%%{init: {"flowchart": {"wrappingWidth": 200}}}%%
 flowchart TD
-    classDef wide width:180px;
+    classDef wide width:200px;
     subgraph LIVE_INGEST["One ECS ingest service (CPU)"]
         INGEST["Poll playlist and fetch<br/>.ts segments"]
         DECODE["Decode segments and<br/>map media timestamps"]
@@ -494,8 +494,8 @@ flowchart TD
     K --> F["Flink: align/aggregate"]
     F --> R["Redis: recent channel<br/>context"]
 
-    SSAI["Publisher SSAI service"] -->|video ad request| A["Go ad decisioning"]
-    A -->|video ad response| SSAI
+    SSAI["Publisher ad server/SSAI"] -->|candidate request| A["Go ad decisioning"]
+    A -->|eligible candidates| SSAI
     SSAI -->|stitched manifest| P["Publisher player"]
     P -->|overlay request| A
     A -->|overlay decision| P
@@ -535,7 +535,7 @@ The CPU task sends audio and frames to both models in parallel. It publishes eac
 **How publishers use live context**
 
 - **Overlays.** The player SDK sends the channel and source content position for the scene on screen. A viewer watching ten minutes behind still requests the timestamp of the cooking scene they’re seeing. Before displaying a prefetched overlay, the player checks that the viewer is still within its valid window. A seek or a scene change may require a fresh decision.
-- **Video breaks.** Publisher SSAI detects an SCTE-35 cue, which signals an upcoming break. It maps the cue to the source timeline and sends its position, duration, and deadline to Go. For a break at `20:15:30 UTC`, Go can use the latest eligible program context before the break. The publisher stitches the returned ads into its HLS playlist.
+- **Video breaks.** Publisher SSAI detects an SCTE-35 cue and maps it to the source timeline. The publisher’s ad server requests candidates using the break position, duration, and deadline. For a break at `20:15:30 UTC`, Go can use the latest eligible pre-break context. The publisher’s ad server builds the final pod, and SSAI stitches it into the HLS playlist.
 - **Shared context, individual decisions.** Both calls can read the same scene tags, timestamps, and safety signals. Go and its demand partners still apply the publisher’s rules and any permitted audience signals. For example, one viewer may already have reached a campaign’s frequency cap.
 
 **Reusing analysis for scheduled reruns**
@@ -588,24 +588,24 @@ This diagram combines opportunity retrieval with ad decisioning. The player SDK 
 ```mermaid
 sequenceDiagram
     participant Feed as Publisher HLS feed
-    participant SSAI as Publisher SSAI
+    participant SSAI as Publisher ad server/SSAI
     participant Decision as Go decision service
     participant Context as Context store
     participant Demand as SSP/DSP demand
 
     Feed->>SSAI: SCTE-35 ad break
-    SSAI->>Decision: Request video ads for break
+    SSAI->>Decision: Request video ad candidates for break
     Decision->>Context: Look up pre-break scene
     Context-->>Decision: Cooking context
     Decision->>Demand: Request eligible video demand
     Demand-->>Decision: Video ad response, or no-bid
-    Decision-->>SSAI: Video ad response, or no-fill
-    Note over SSAI: Stitch selected ad into playback manifest
+    Decision-->>SSAI: Eligible candidates or no-bid
+    Note over SSAI: Ad server builds final pod, SSAI stitches it
 ```
 
-Later, the publisher's SSAI service targets the scene right before an ad break. It asks for video ads from our decision service. By then, our analysis workers have stored available pre-break context. If that context isn’t ready by the SSAI deadline, the decision service uses a publisher-approved fallback or returns no-fill.
+The publisher’s ad server requests candidates using the agreed pre-break context. If that context is unavailable, Go follows the agreed fallback policy and returns eligible candidates or no-bid by the deadline.
 
-Our decision service gets pre-break scene context, asks programmatic demand (SSP/DSP) for video ads, then returns a video ad response or no-fill. The SSAI service stitches selected ads into the viewer's playback manifest. We measure what ads viewers see separately from what we selected.
+The publisher’s ad server combines candidates with its other demand and selects the final pod. SSAI stitches it into the viewer’s playback manifest. Playback reporting measures which ads viewers actually saw.
 
 ### OpenRTB bid flow for CTV
 
@@ -615,11 +615,11 @@ The blue bid request and bid response arrows in the VOD and live TV architecture
 
 ![BidsCube illustration of a bid request flowing from the seller through an SSP to DSPs, with bids returning for an auction](img/openrtb_transaction_flow.png)
 
-- **Identify the video ad break.** The publisher's SSAI asks Go ad decisioning for video ads at a VOD cue point or an SCTE-35-signaled live break.
+- **Identify the video ad break.** The publisher identifies a VOD cue point or an SCTE-35-signaled live break and requests candidates from Go.
 - **Send the bid request.** Go ad decisioning sends the video opportunity and relevant content context to the supply-side platform (SSP). The SSP offers the publisher's inventory to eligible demand-side platforms (DSPs).
 - **Bid or pass.** A DSP checks campaign targeting, pacing, frequency caps, and whether its creative fits. If it bids, it returns a CPM and creative details before the bid deadline.
-- **Run the auction and fill the pod.** The SSP filters bids by price floors, deal terms, and creative rules. In this example, the SSP selects eligible bids that fit the break under its auction and podding rules. Depending on the integration, the publisher's ad server or SSAI workflow may handle some or all pod assembly. With a direct DSP connection, Go ad decisioning evaluates the buyer's bid itself.
-- **Return the decision and stitch the ad.** Go ad decisioning returns the selected ads or no-fill by the publisher's deadline. The publisher's SSAI stitches the selected ads into its HLS manifest.
+- **Evaluate demand.** The SSP runs its auction under its own rules and returns bids or auction results. Go checks which responses meet the publisher’s request and returns eligible candidates or no-bid in time. The publisher-to-Go API can use an agreed internal format, with OpenRTB on supported demand connections.
+- **Build and stitch the final pod.** The publisher’s ad server combines those candidates with direct campaigns and other demand. It applies break-wide rules such as total duration and competitive separation, then sends the ordered pod to SSAI for stitching.
 - **Measure playback.** Track auction wins separately from playback and billable events. A winning ad later in the pod may never play if the viewer leaves during the break.
 
 [BidsCube transaction overview and illustrations](https://bidscube.com/blog/what-is-openrtb-and-how-does-it-power-programmatic-advertising/)
