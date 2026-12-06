@@ -19,30 +19,30 @@ A: Before I start, let's clarify your requirements.
 - Can publisher send us **source content position** for each ad opportunity? (Assume YES.)
 - **How quickly** does it need our answer? (Assume p99 < 200 ms)
 
-## Functional Requirements: [All requirements total: 5 min]
+## Functional Requirements [5 min for all requirements]
 
-1. **Analyze live channels**: continuously analyze HLS feeds and make timestamped scene context
-2. **Serve ad overlays**: match player's source position to scene and return eligible overlay decision (or no-fill)
-3. **Support video ad breaks**: use pre-break context to return video ad candidates to publisher's ad server (or no-fill). Publisher picks and stitches final ad pod.
+1. **Analyze live feeds.** Produce timestamped scene context from HLS.
+2. **Serve overlays.** Match viewer’s position and return an overlay or no-fill.
+3. **Support ad breaks.** Send video ad candidates using pre-break context. The publisher builds and stitches the pod.
 
-## Non-Functional Requirements:
+## Non-Functional Requirements
 
-1. **Speed**: **Meet publisher's deadline for ad response**. Assume **p99 < 200 ms** for Go API.
-2. **Accuracy**: **Give context for right scene**. Use mapped source position and check context still eligible for the opportunity.
-3. **Availability**: **Keep serving during channel spikes/failures**. If dependency fails or demand arrives too late, return agreed fallback or no-fill in time for publisher to keep playback going.
+1. **Speed.** Meet the publisher’s deadline. Assume Go API has **p99 < 200 ms**.
+2. **Accuracy.** Match the scene to the viewer’s source position.
+3. **Availability.** During spikes or failures, return fallback or no-fill by the deadline.
 4. **Scale:**
-   1. 10K channels
-   2. 10M concurrent viewers (1K concurrent viewers/channel)
-   3. 3 ad opportunities each 10 min
-   4. Decision rate = 10M viewers * 3 ads / 600 s = 50K requests/s
-   5. Peak target = 10x = 500K requests/s (live sports peak)
-   6. 10K channels * 1 segment / 6 s ≈ 1,700 segments/s across 1 variant stream/channel
+   1. Channels: **10K**
+   2. Segment process rate: 1 segment every 6 seconds = 10K/6 ≈ **1,700 segments/s**
+   3. Total concurrent viewers: **10M** (1K viewers/channel)
+   4. Ad opportunities: **3/viewer each 10 min**
+   5. Ad decision rate: 10M viewers * 3 ad ops/viewer / 600 s = **50K decisions/s**
+   6. Peak scale (Super Bowl) = 10x = **500K decisions/s**
 
 ## API/System Interface: [5 min]
 
 We get publisher's live HLS feed to analyze.
 
-The 2 ad calls share the same idea: tell us what’s playing and where.
+The 2 ad calls share same idea: tell us what’s playing and where.
 
 1. **Ad Overlay:** Publisher's player asks us for overlay:
    - Input: Content + Viewer's source position
@@ -136,17 +136,13 @@ Live TV response:
 
 ## Sequence Diagrams. Follow 1 cooking scene through whole system: [7 min]
 
-Let's walk through example. A viewer watches a live cooking TV channel. A chef starts making pasta in a pan. Our system analyzes that scene once, then uses resulting context for both an overlay ad and for an upcoming ad break.
+Analyze one pasta scene. Reuse its context for an overlay now and a video ad at the next break.
 
-**1. Show cooking overlay ad during a scene**
+**1. Show a cooking overlay**
 
-- At regular channel content times, our **analysis worker examines sampled video frames/audio** from publisher's HLS feed. It IDs signals like "cooking, pasta, and cookware."
-- We **store those context signals with channel ID and content-time**. That lets decision service get the right scene later. We ID ad opportunity in cooking scene.
-- Publisher **player SDK gets that ad opportunity and requests ad decision**.
-- **Go decision service gets matching context**
-- **Go sends bid request to programmatic demand (SSP/DSP) for eligible overlay ad**.
-- **Go decides on overlay (or no-fill) and returns it to player.** If cookware ad is picked and the viewer is still watching a related scene, player shows ad as that scene plays.
-- (Playback reporting measures which ads viewers actually saw.)
+- Analyze HLS feed and store `pasta` and `cookware` by channel and source time in context store.
+- Player asks Go for an overlay. Go looks up scene from context store, asks SSP/DSP demand, and returns 1 ad or no-fill.
+- Player shows overlay ad if the viewer is still in that scene.
 
 ```mermaid
 sequenceDiagram
@@ -167,15 +163,11 @@ sequenceDiagram
     Note over Player: Show overlay while cooking scene plays
 ```
 
-**2. Fill SCTE-35 ad break**
+**2. Fill an SCTE-35 break**
 
-- **At SCTE-35 ad break, HLS feed triggers publisher's SSAI service to call its ad server for ads to fill ad pod.**
-- **Publisher ad server calls our Go service for video ad candidates.**
-- **Go calls our context store** to look up pre-break scene context.
-- **Go sends bid request to SSP/DSP for eligible video ads by publisher deadline.**
-- **If no context found, Go follows agreed fallback policy and returns eligible candidates (or no-bid)**.
-- **Publisher’s ad server combines candidates** with its other demand and **picks final ad pod**. **SSAI stitches it** into viewer’s playback manifest.
-- (Playback reporting measures which ads viewers actually saw.)
+- SSAI sees SCTE-35 ad break. Publisher’s ad server asks Go for video ad candidates.
+- Go looks up pre-break context, asks SSP/DSP demand, and returns candidates or no-bid by publisher's deadline.
+- Publisher's ad server builds ad pod. SSAI stitches it into the playlist.
 
 ```mermaid
 sequenceDiagram
@@ -197,10 +189,10 @@ sequenceDiagram
 
 ## High-Level Design [15 min]. Only cover either live TV or VOD design, not both!
 
-- For live TV design, we continuously analyze publisher’s live HLS feed once per channel and reuse timestamped scene context across viewers.
-- Our Go decision service calls SSP/DSP and matches an ad opportunity to relevant source content time.
-- Publisher’s player requests and renders contextual overlays
-- Publisher’s ad server requests candidates and builds the final pod, which SSAI stitches into HLS playback.
+- Analyze each live HLS feed once. Share scene context across viewers.
+- Go matches source time to context and asks demand for bids.
+- The player requests and shows overlays.
+- The ad server requests candidates and builds the pod. SSAI stitches it.
 
 Draw first simple version:
 
@@ -228,7 +220,7 @@ Expand the **analysis** box only if needed:
 
 > “At larger scale, the worker publishes observations to Kafka, Flink aligns them, and Redis serves recent context. I could start with a simpler worker and store.”
 
-This is still your README design. You’re just revealing it in layers.
+Reveal your README design in layers.
 
 | If Jan asks about… | What to draw or explain                                                                                                                                                                                                                                                                                                   |
 | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -282,25 +274,17 @@ flowchart TD
 
 **From a live segment to scene context**
 
-- Analyze each feed once and reuse the results across its viewers.
-- In AWS deployment, 1 CPU-based ECS service handles polling and decoding.
-- 2 separate ECS services on GPU-backed EC2 keep speech and vision models loaded. They scale independently. [AWS ECS GPU task definitions](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/ecs-gpu.html)
+- **Ingest once per feed.** One CPU ECS service polls HLS and uses FFmpeg to extract timestamped audio and frames.
+- **Analyze in parallel.** Separate GPU ECS services keep the speech and vision models loaded and scale independently.
+- **Publish as results arrive.** The ingest worker sends each result to Kafka by feed. Flink joins results by source time and writes recent context to Redis for Go. If Flink restarts, it can replay the results from Kafka.
 
-| Step                        | Example input → output                                                                                                                                                                   |
-| --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Poll and fetch**          | The cooking channel’s rolling HLS playlist → new `segment_104.ts` and its timeline metadata. Track which segments have already been fetched and detect discontinuities or feed restarts. |
-| **Decode and map time**     | Segment bytes and timing information → audio and sampled frames tagged with source content time. FFmpeg handles media extraction.                                                        |
-| **Speech-to-text**          | The segment’s audio → “Add the pasta to the pan,” with start and end times.                                                                                                              |
-| **Vision inference**        | Sampled frames → `pasta`, `frying pan`, and `stovetop`, with the times those items were visible.                                                                                         |
-| **Kafka, Flink, and Redis** | Separate speech and vision observations → a timed scene record in Redis, such as `20:15:00–20:15:06 UTC`, tagged `pasta` and `cookware`.                                                 |
-
-- CPU task sends audio + image frames to speech + vision models in parallel.
-- It publishes each completed result to Kafka, keyed by feed.
-- If vision times out, speech can still reach Kafka with vision marked missing.
-- Flink aligns results by source time, even when they arrive out of order. It publishes recent context to Redis.
-- If Flink restarts, it can replay completed observations without rerunning the models.
-- Worker writes recent channel context to Redis.
-- Go service calls context store to make overlay + ad candidate decisions.
+| Step | Example input → output |
+|---|---|
+| **Fetch** | HLS playlist → new `segment_104.ts` |
+| **Decode** | Segment → audio and frames with source times |
+| **Speech** | Audio → “Add the pasta,” with timestamps |
+| **Vision** | Frames → `pasta`, `frying pan`, with timestamps |
+| **Combine** | Speech + vision → `20:15:00–20:15:06 UTC`: `pasta`, `cookware` in Redis |
 
 ### VOD: Analyze once, serve many viewers
 
