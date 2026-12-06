@@ -53,17 +53,27 @@ The publisher gives us an HLS feed to analyze.
 
 ### Whiteboard
 
-Say who calls each API and who picks the ad.
+| API                | Request → response. (Don't write this column)         |
+| ------------------ | ----------------------------------------------------- |
+| `POST /overlays`   | `channel + viewer source time → overlay + time range` |
+| `POST /candidates` | `channel + break source time + duration → candidates` |
 
-| API | Request → response |
-|---|---|
-| `POST /overlay-decisions` | `channel + viewer source time → overlay + valid range` |
-| `POST /video-ad-candidates` | `channel + break source time + duration → candidates` |
+**Bare Live TV payloads. Write this:**
+
+```text
+Player calls POST /overlays
+Request:  { channel, viewer position }
+Response: { overlay, time range }
+
+Ad Server calls POST /candidates
+Request:  { channel, break ID, break position, duration }
+Response: { candidates[] }
+```
 
 **Say aloud as you write each row.**
 
-- **Overlay decisions.** “The player sends the channel and the viewer’s source time. Go picks one overlay and returns it with its valid time range, or returns no-fill.”
-- **Video ad candidates.** “The publisher’s ad server sends the channel, the break’s source time, and the break duration. Go returns eligible candidates or no-bid. The publisher’s ad server builds the pod, and SSAI stitches it.”
+- **Overlay decisions.** “The player sends the channel and viewer’s source time. Go picks 1 overlay and returns it with its time range, or returns no-fill.”
+- **Video ad candidates.** “The publisher’s ad server sends the channel and the break’s source time + duration. Go returns ad candidates or no-bid. The publisher’s ad server builds the pod, and SSAI stitches it.”
 
 **If Jan asks for example.** “For `cook1` at source time 20:15:04, Go returns a cookware overlay valid until 20:15:09. For a 60-second break at source time 20:15:14, Go might return two 30-second spots with prices and VAST references. The publisher gives us a wall-clock deadline for the response.” For VOD, use the asset ID and offset from the start of the asset.
 
@@ -71,7 +81,7 @@ Add details like break IDs, retries, or slot constraints if Jan wants to go deep
 
 ### Full API examples for reference
 
-#### `POST /overlay-decisions`
+#### `POST /overlays`
 
 **Live TV request**
 
@@ -107,7 +117,7 @@ Add details like break IDs, retries, or slot constraints if Jan wants to go deep
 }
 ```
 
-#### `POST /video-ad-candidates`
+#### `POST /candidates`
 
 **Live TV request**
 

@@ -272,7 +272,7 @@ The HLS `#EXT-X-PROGRAM-DATE-TIME` **[tag can anchor the source timeline to UTC]
 
 In the samples below, the player asks about `content_ms=12400` (12.4 seconds), Go returns an overlay valid from `12000` to `18000` (12 to 18 seconds), and the publisher asks for video candidates at `cue_ms=120000` (2 minutes). All these offsets refer to the original cut of the asset, even if inserted ads shift elapsed playback time.
 
-#### `POST /overlay-decisions`
+#### `POST /overlays`
 
 **Go makes the overlay decision.** It may receive several OpenRTB bids, apply the publisher’s rules, and return one selected creative and its valid time range, or no-fill. The SDK checks the playhead before rendering. It receives a decision, so it needs neither a list of bids nor `price_cpm` to choose an ad.
 
@@ -344,7 +344,7 @@ In the samples below, the player asks about `content_ms=12400` (12.4 seconds), G
 }
 ```
 
-#### `POST /video-ad-candidates`
+#### `POST /candidates`
 
 **The publisher’s ad server makes the final video selection.** Go can return eligible candidates with `price_cpm` and VAST details. The publisher’s ad server can combine them with its own demand and choose the final pod. There is no minimum of two candidates. The response may contain one, several, or no-bid.
 
