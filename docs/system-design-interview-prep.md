@@ -211,39 +211,67 @@ The publisher can also use direct campaigns and other deals when it fills the po
 
 ## Which core entities belong on the whiteboard?
 
-I’d start with the identifiers that cross service boundaries. A scene and a break are different records even when the scene supplies its context.
+> “I’d draw content, scene, ad opportunity, and ad result. If we cover measurement, I’ll add a playback event.”
 
-| Entity | Example | Why it exists |
-|---|---|---|
-| Content reference | `publisher=p1, channel=cook1, epoch=e9` or `asset=pasta42, version=v3` | Distinguishes feeds and edits. |
-| Scene | `c91, [20:15:02.400Z,20:15:09Z), tags=[pasta,cookware], revision=2` | Reusable context and provenance for the lookup. |
-| Opportunity | `o42, format=overlay, valid_interval=…` or `b77, format=video, duration=60s` | Captures what can be filled and when. |
-| Decision | `d1, break=b77, slot=2, creative=c4, duration=15s` | Connects selection, retries, and downstream measurement. |
-| Playback event | `evt9, decision=d1, slot=2, type=complete` | Records an observed outcome with its own identity. |
+| Entity | What I’d write |
+|---|---|
+| Content | Channel `cook1` for live or episode `pasta42` for VOD |
+| Scene | A time range tagged `pasta, cookware` |
+| Ad opportunity | An overlay at a playback position or a video break with a duration |
+| Ad result | An overlay decision or a list of video ad candidates, with a response ID |
+| Playback event, if measuring | “Ad started” or “ad completed,” linked to the relevant ad occurrence |
 
-For live, preserve the source timeline in the first three records. For VOD, use offsets against the exact asset version. Keep shared scene context independent of viewer-level data so it can be reused across sessions.
+### When do I need version, revision, or feed epoch?
+
+Leave these off the first sketch. Bring them up if Jan asks how the design handles edits, late analysis, or timeline resets.
+
+- **Asset version (**`v3`**)** identifies an edit of the video. If a new cut moves the pasta scene from minute 12 to minute 10, keep each cut’s annotations separate. A unique asset ID per cut can serve the same purpose.
+- **Scene revision (**`2`**)** identifies an update to the same scene record. Vision first reports cookware, then speech adds pasta. Revision 2 lets Redis keep the newer result if an old write is retried. This is internal bookkeeping.
+- **Feed epoch (**`e9`**)** identifies one generation of a live feed’s timeline. If a restart resets timestamps and causes positions to repeat, a new epoch keeps the old and new scenes separate. If the feed ID and source time already identify a position uniquely, that pair is enough for the opening sketch.
 
 ## What APIs and system interfaces map to the core entities for live TV and VOD?
 
-> “I’d use the same decision interfaces for both designs. The player SDK requests an overlay for its current content position, and the publisher’s ad server requests video candidates for a break. Live requests identify a channel, feed epoch, and mapped source time. VOD requests identify an asset version and a source offset. The overlay response includes a decision ID. For video, correlate the candidate response and break IDs with the publisher’s final selection and playback events.”
+> “The two ad calls share the same idea: tell us what’s playing and where. The player asks for an overlay. The publisher’s ad server asks for video candidates and builds the final pod.”
 
-The endpoint names and payloads below are illustrative. The publisher owns playback and stitching.
+**Remember content + position.** Live uses **channel + [mapped source time](#how-do-i-match-a-live-scene-to-what-this-viewer-sees)**, such as `cook1 at 20:15:04 UTC`, even if the viewer is ten minutes behind. VOD uses **asset + offset**, such as `pasta42 at 12:10`.
 
-| Interface and caller | Core entities | Live TV example | VOD example | Result and purpose |
-|---|---|---|---|---|
-| Publisher supplies content for analysis | Content reference | Register an HLS feed for `cook1/e9` with its source timeline mapping | Supply an MP4 or discover it from MRSS as `pasta42/v3` | A registered feed or asset version gives the analysis pipeline a stable identity for publishing scenes. |
-| Internal context lookup by the decision service | Content reference, scene | `cook1/e9 @ 20:15:04Z` in source time, or an eligible pre-break range | `pasta42/v3 @ 12400 ms` in source time, or an eligible pre-cue range | A matching scene ID, interval, tags, safety signals, and revision, or no eligible context. Both decision paths reuse this lookup. |
-| `POST /v1/overlay-decisions` from the player SDK | Content reference, opportunity, decision | `session=s7, opportunity=o42, cook1/e9, content_utc=20:15:04Z` | `session=s7, opportunity=o42, pasta42/v3, content_ms=12400` | Decision ID, renderable creative, and validity interval on the source timeline, or no-fill. The SDK checks the playhead before rendering. |
-| `POST /v1/video-ad-candidates` from publisher ad server/SSAI | Content reference, break opportunity, candidate response | `break=b77, cook1/e9, break_utc=20:15:14Z, duration_s=60` from a mapped SCTE-35 break | `break=b77, pasta42/v3, cue_ms=120000, duration_s=60` from a preset cue | The request includes the deadline and slot constraints. Return a response ID and eligible candidates with VAST markup or references, or no-bid. The publisher’s ad server orders the final pod and SSAI stitches it. |
-| `POST /v1/playback-events` from the agreed publisher integration | Decision, playback event | `event_id=evt9, session=s7, decision=d1, slot=2, type=complete` | Same event contract for a VOD decision | Acknowledge the event and deduplicate by its stable identity. The decision ID joins observed playback to the original selection. |
+| Interface | Minimum to explain | Result |
+|---|---|---|
+| Publisher supplies media | Live HLS feed or VOD file | Analysis produces timestamped scenes. |
+| Internal scene lookup | Content + position | Scene tags and safety information. For breaks, look up eligible preceding context. |
+| Player SDK asks for an overlay | Content + viewer’s source position | Overlay and its valid time range, or no-fill. |
+| Publisher ad server asks for video candidates | Content + break position + break duration | Eligible video candidates or no-bid. The publisher’s ad server builds the pod and SSAI stitches it. |
+| Publisher reports playback, if in scope | Ad occurrence + event type | Record an ad start, completion, or other event. |
 
-- **Live TV.** A viewer watching the 20:15:04 scene might make the request at 20:25:04. The publisher sends the scene’s source time, 20:15:04, so the lookup finds the cooking scene.
-- **VOD.** If a 30-second inserted ad has already played, a viewer at 12:40 on the stitched timeline may be at 12:10 in the movie. Send the original asset’s 12:10 offset and its version.
-- **Retries and permissions.** Identify the publisher from its credentials. If the same viewer’s request for break `b77` times out, retry with the same request key so the service can reuse a still-valid decision. [Publisher API details](#what-do-the-two-publisher-apis-receive-and-return) · [README live and VOD designs](../README.md#scaling-scenebid-vod-and-live-linear-tv)
+Discuss deadlines, slot rules, authentication, and retry IDs when Jan asks for the full contract. The examples below are there for that follow-up.
 
 ### Sample API requests and responses
 
-#### `POST /v1/overlay-decisions`
+#### Live TV time fields
+
+| Field                  | Where it appears           | What time it means                                                                                                                        |
+| ---------------------- | -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `content_utc`          | Overlay request            | **Source time** of the scene the player is asking about.                                                                                  |
+| `start_utc`, `end_utc` | Overlay response           | Start and end of the overlay’s valid window on the **source timeline**. The player checks its mapped playhead before showing the overlay. |
+| `break_utc`            | Video ad candidate request | **Source time** at which the video break starts.                                                                                          |
+| `deadline_utc`         | Video ad candidate request | **Actual UTC time** by which the publisher needs Go’s response. Requests for the same break can have different deadlines.                 |
+| `occurred_at_utc`      | Playback event request     | **Actual UTC time** when the reported playback event occurred.                                                                            |
+
+The HLS `#EXT-X-PROGRAM-DATE-TIME` **[tag can anchor the source timeline to UTC](#how-do-i-match-a-live-scene-to-what-this-viewer-sees)**. Use the difference between the frame’s PTS (presentation timestamp) and the segment’s anchor PTS to find the frame’s offset. If a segment starts at `20:15:00Z`, a frame four seconds in maps to `20:15:04Z`. A viewer ten minutes behind reaches that frame around `20:25:04Z` and still sends `content_utc=20:15:04Z`. An overlay ending at source time `20:15:09Z` is valid until that viewer reaches the same source position around `20:25:09Z`.
+
+#### VOD time fields
+
+| Field                | Where it appears           | What time it means                                                                                                                                      |
+| -------------------- | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `content_ms`         | Overlay request            | Position the player asks about, in **milliseconds from start of original video**. Go uses it to find the scene and decide whether to return an overlay. |
+| `start_ms`, `end_ms` | Overlay response           | Bounds of the overlay’s valid window, using the same asset timeline.                                                                                    |
+| `cue_ms`             | Video ad candidate request | Preset break position chosen by the publisher, in **milliseconds from start of original video**.                                                        |
+| `deadline_utc`       | Video ad candidate request | **Actual UTC time** by which the publisher needs Go’s response, just as in live TV.                                                                     |
+| `occurred_at_utc`    | Playback event request     | **Actual UTC time** when the reported playback event occurred.                                                                                          |
+
+In the samples below, the player asks about `content_ms=12400` (12.4 seconds), Go returns an overlay valid from `12000` to `18000` (12 to 18 seconds), and the publisher asks for video candidates at `cue_ms=120000` (2 minutes). All these offsets refer to the original cut of the asset, even if inserted ads shift elapsed playback time.
+
+#### `POST /overlay-decisions`
 
 **Live TV request**
 
@@ -313,7 +341,7 @@ The endpoint names and payloads below are illustrative. The publisher owns playb
 }
 ```
 
-#### `POST /v1/video-ad-candidates`
+#### `POST /video-ad-candidates`
 
 **Live TV request**
 
@@ -334,7 +362,7 @@ The endpoint names and payloads below are illustrative. The publisher owns playb
     30
   ],
   "max_ads": 4,
-  "deadline_utc": "2026-11-30T20:15:11.250Z"
+  "deadline_utc": "2026-11-30T20:25:11.250Z"
 }
 ```
 
@@ -413,7 +441,7 @@ The endpoint names and payloads below are illustrative. The publisher owns playb
 }
 ```
 
-The VOD cue is an asset offset. The deadline is a wall-clock cutoff in both designs. In this example, each VAST URL addresses one candidate. The publisher’s ad server returns the final ordered pod to its SSAI workflow.
+The live `break_utc` is on the source timeline, and the VOD `cue_ms` is an offset in the original asset. In both designs, `deadline_utc` is the **actual wall-clock time** by which the publisher needs the response. In the live example, a viewer ten minutes behind reaches the `20:15:14Z` source break at about `20:25:14Z` wall-clock time. The illustrative cutoff of `20:25:11.250Z` leaves 2.75 seconds for publisher preparation and stitching. The publisher sets the cutoff based on its workflow. In this example, each VAST URL addresses one candidate. The publisher’s ad server returns the final ordered pod to its SSAI workflow.
 
 When there is no eligible ad before the cutoff, the overlay API can return no-fill and the player skips the overlay. The video candidate API can return no-bid with an empty candidate list. The publisher can still fill the break from its other demand or apply its fallback.
 
@@ -427,9 +455,9 @@ When there is no eligible ad before the cutoff, the overlay API can return no-fi
 }
 ```
 
-#### `POST /v1/playback-events`
+#### `POST /playback-events`
 
-The same payload works for live or VOD. This example reports playback of slot 2 from the live video decision above. The publisher uses the same event ID on retry.
+The same payload works for live or VOD. Assume the publisher selects both 30-second candidates from the live response above, in the order shown. For the delayed viewer, slot 2 finishes at about `20:26:14Z` wall-clock time. The publisher uses the same event ID on retry.
 
 **Request**
 
@@ -440,7 +468,7 @@ The same payload works for live or VOD. This example reports playback of slot 2 
   "decision_id": "d-video-live",
   "slot": 2,
   "type": "complete",
-  "occurred_at_utc": "2026-11-30T20:16:20Z"
+  "occurred_at_utc": "2026-11-30T20:26:14Z"
 }
 ```
 
