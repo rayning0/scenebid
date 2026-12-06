@@ -28,6 +28,7 @@ Rehearsal guide for Jan’s interview. The [SceneBid README](../README.md) docum
 - **Publisher integrations and content analysis**
   - **API contracts and data flow**
     - [What do the two publisher APIs receive and return?](#what-do-the-two-publisher-apis-receive-and-return)
+    - [How does Go build the OpenRTB bid request from a publisher request?](#how-does-go-build-the-openrtb-bid-request-from-a-publisher-request)
     - [How does the cooking scene flow through both integrations?](#how-does-the-cooking-scene-flow-through-both-integrations)
     - [What goes into and comes out of each live TV step?](#what-goes-into-and-comes-out-of-each-live-tv-step)
     - [What goes into and comes out of each VOD step?](#what-goes-into-and-comes-out-of-each-vod-step)
@@ -231,7 +232,7 @@ Leave these off the first sketch. Bring them up if Jan asks how the design handl
 
 ## What APIs and system interfaces map to the core entities for live TV and VOD?
 
-> “The two ad calls share the same idea: tell us what’s playing and where. The player asks for an overlay. The publisher’s ad server asks for video candidates and builds the final pod.”
+> “The two ad calls share the same idea: tell us what’s playing and where. The player asks Go to choose one overlay. The publisher’s ad server asks Go for video candidates and builds the final pod.”
 
 **Remember content + position.** Live uses **channel + [mapped source time](#how-do-i-match-a-live-scene-to-what-this-viewer-sees)**, such as `cook1 at 20:15:04 UTC`, even if the viewer is ten minutes behind. VOD uses **asset + offset**, such as `pasta42 at 12:10`.
 
@@ -272,6 +273,8 @@ The HLS `#EXT-X-PROGRAM-DATE-TIME` **[tag can anchor the source timeline to UTC]
 In the samples below, the player asks about `content_ms=12400` (12.4 seconds), Go returns an overlay valid from `12000` to `18000` (12 to 18 seconds), and the publisher asks for video candidates at `cue_ms=120000` (2 minutes). All these offsets refer to the original cut of the asset, even if inserted ads shift elapsed playback time.
 
 #### `POST /overlay-decisions`
+
+**Go makes the overlay decision.** It may receive several OpenRTB bids, apply the publisher’s rules, and return one selected creative and its valid time range, or no-fill. The SDK checks the playhead before rendering. It receives a decision, so it needs neither a list of bids nor `price_cpm` to choose an ad.
 
 **Live TV request**
 
@@ -342,6 +345,8 @@ In the samples below, the player asks about `content_ms=12400` (12.4 seconds), G
 ```
 
 #### `POST /video-ad-candidates`
+
+**The publisher’s ad server makes the final video selection.** Go can return eligible candidates with `price_cpm` and VAST details. The publisher’s ad server can combine them with its own demand and choose the final pod. There is no minimum of two candidates. The response may contain one, several, or no-bid.
 
 **Live TV request**
 
@@ -522,6 +527,23 @@ Use cooking-channel bid request to explain how a PMP deal floor differs from the
 | Publisher ad server/SSAI | `break=b77, channel=cook1, epoch=e9, break_utc=20:15:14Z, duration_s=60, deadline=…`. For VOD send the asset version and preset cue time. | Eligible video candidates with durations and VAST references, or no-bid. The publisher’s ad server selects and orders the final pod, and SSAI stitches it. |
 
 The SDK can ask at publisher-approved overlay opportunities, or prefetch opportunity windows from Kontext and request a decision shortly before the viewer reaches one. Recheck the window on seek, pause/resume, or scene change. Use a stable opportunity ID so a retry can return the same decision within its validity period.
+
+## How does Go build the OpenRTB bid request from a publisher request?
+
+> “The publisher tells Go what ad space is available and what can play. Go adds scene context, builds the OpenRTB request, and calls the SSP. The publisher’s ad server uses the candidates Go returns to build the final pod.”
+
+There are two calls. **Publisher ad server → Go** uses `POST /video-ad-candidates`, the API we agree on with the publisher. **Go → SSP** uses OpenRTB. The short POST example focuses on the break and timing. A real integration must either send the other inputs or let Go look them up.
+
+| OpenRTB fields | Where Go gets them |
+|---|---|
+| `app.bundle`, `device.devicetype` | The publisher sends app and device details where permitted. If it sends a registered placement ID that identifies the app, Go can look up the app bundle. |
+| `app.content.title` | Publisher metadata for the program or asset. |
+| `app.content.cat`, `cattax`, `keywords`, scene ID in `ext` | Go looks up eligible program context before the break. For example, use “cooking, cast-iron skillet” as keywords. Map category IDs to the taxonomy the SSP expects and set `cattax` so it knows how to interpret them. Share custom scene IDs only if the integration supports them. |
+| `video.poddur`, `minduration`, `maxduration`, `maxseq` | The publisher supplies the offered duration, allowed ad lengths, and maximum ad count. A 120-second break may have only 30 seconds available to this demand path. Send the offered 30 seconds. If the publisher allows only specific lengths, preserve that rule when requesting and validating bids. |
+| `video.mimes`, `protocols`, `bidfloor`, `pmp.deals` | Use the agreed placement and SSP configuration, with request-level overrides where supported. For example, the cooking placement accepts MP4 and has a $12.50 CPM open-auction floor. Include a deal only when it applies. |
+| `id`, `imp[].id`, `tmax` | Go assigns IDs for the outbound bid request and impression. It sets `tmax` from the time remaining after context lookup, allowing time to check bids and reply. For example, with 130 ms left and 30 ms reserved, send at most 100 ms, subject to the SSP’s agreed limit. |
+
+The publisher can call other demand partners in parallel. For this path, **Go calls the SSP** and returns eligible candidates or no-bid. The publisher’s ad server can combine those candidates with other ads, then send the ordered pod to publisher SSAI for stitching. [README CTV pod bid request](../README.md#bid-request) · [README bid flow](../README.md#openrtb-bid-flow-for-ctv)
 
 ## How does the cooking scene flow through both integrations?
 
