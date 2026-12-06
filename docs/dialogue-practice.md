@@ -11,13 +11,28 @@ A: Before I start, let's clarify your requirements.
 
 2. Ownership:
 
-- For video ad breaks, do we return **eligible ad candidates** or **assemble final ad pod**? (Assume first.)
 - Does publisher **own video player, SSAI, and ad server**? (Assume YES.)
+- For video ad breaks, do we **assemble final ad pod** or return **eligible ad candidates** ? (Assume 2nd.)
 
 3. Timing:
 
-- Can publisher send us **source content position** for each ad opportunity? (Assume YES.)
-- **How quickly** does it need our answer? (Assume p99 < 200 ms)
+- **How quickly** does publisher need our answer? (Assume p99 < 200 ms)
+
+### Whiteboard
+
+Write these 2 lines during requirements discussion:
+
+```text
+Functional: HLS → scene context | overlay decision | video candidates
+Non-functional: p99 < 200 ms | right scene | fallback on failure
+```
+
+Say aloud: “Go picks the overlay. The publisher builds and stitches the video pod.” Save the capacity math for high-level design. When you get there, write just the numbers that drive the design:
+
+```text
+10K channels → ~1,700 segments/s
+10M viewers → 50K decisions/s avg, 500K peak
+```
 
 ## Functional Requirements [5 min for all requirements]
 
@@ -40,18 +55,28 @@ A: Before I start, let's clarify your requirements.
 
 ## API/System Interface: [5 min]
 
-We get publisher's live HLS feed to analyze.
+The publisher gives us an HLS feed to analyze.
 
-The 2 ad calls share same idea: tell us what’s playing and where.
+### Whiteboard
 
-1. **Ad Overlay:** Publisher's player asks us for overlay:
-   - Input: Content + Viewer's source position
-   - Output: **Overlay and its valid time range (or no-fill). We make final overlay decision**.
-2. **Ad Break:** Publisher’s ad server asks us for video candidates, then its SSAI builds final pod for ad break:
-   - Input: Content + ad break position + break duration
-   - Output: **Eligible video ad candidates (or no-bid). Publisher makes final ad pod decision**.
+Say who calls each API and who picks the ad.
 
-**POST /overlay-decisions (Live TV request):**
+| API | Request → response |
+|---|---|
+| `POST /overlay-decisions` | `channel + viewer source time → overlay + valid range` |
+| `POST /video-ad-candidates` | `channel + break source time + duration → candidates` |
+
+**Say aloud.** “The player asks about what the viewer is watching. Go picks the overlay or returns no-fill. For a video break, the publisher’s ad server asks for candidates. Go returns eligible ads or no-bid. The ad server builds the pod and SSAI stitches it.”
+
+**If Jan asks for example.** “For `cook1` at source time 20:15:04, Go returns a cookware overlay valid until 20:15:09. For a 60-second break at source time 20:15:14, Go might return two 30-second spots with prices and VAST references. The publisher gives us a wall-clock deadline for the response.” For VOD, use the asset ID and offset from the start of the asset.
+
+Add details like break IDs, retries, or slot constraints if Jan wants to go deeper. [Full API examples](system-design-interview-prep.md#sample-api-requests-and-responses)
+
+### Full API examples for reference
+
+#### `POST /overlay-decisions`
+
+**Live TV request**
 
 ```json
 {
@@ -67,7 +92,7 @@ The 2 ad calls share same idea: tell us what’s playing and where.
 }
 ```
 
-Live TV response:
+**Live TV response**
 
 ```json
 {
@@ -85,7 +110,9 @@ Live TV response:
 }
 ```
 
-**POST /video-ad-candidates (Live TV request):  <--- for SCTE-35 ad break**
+#### `POST /video-ad-candidates`
+
+**Live TV request**
 
 ```json
 {
@@ -108,7 +135,7 @@ Live TV response:
 }
 ```
 
-Live TV response:
+**Live TV response**
 
 ```json
 {
@@ -144,6 +171,24 @@ Analyze one pasta scene. Reuse its context for an overlay now and a video ad at 
 - Player asks Go for an overlay. Go looks up scene from context store, asks SSP/DSP demand, and returns 1 ad or no-fill.
 - Player shows overlay ad if the viewer is still in that scene.
 
+**Whiteboard**
+
+```mermaid
+sequenceDiagram
+    participant P as Player
+    participant G as Go
+    participant C as Context
+    participant D as Demand
+    P->>G: Channel and source time
+    G->>C: Look up scene
+    C-->>G: Pasta, cookware
+    G->>D: Request overlay bids
+    D-->>G: Bids
+    G-->>P: Selected overlay or no-fill
+```
+
+**Full diagram**
+
 ```mermaid
 sequenceDiagram
     participant Feed as Publisher HLS feed
@@ -168,6 +213,26 @@ sequenceDiagram
 - SSAI sees SCTE-35 ad break. Publisher’s ad server asks Go for video ad candidates.
 - Go looks up pre-break context, asks SSP/DSP demand, and returns candidates or no-bid by publisher's deadline.
 - Publisher's ad server builds ad pod. SSAI stitches it into the playlist.
+
+**Whiteboard**
+
+```mermaid
+sequenceDiagram
+    participant A as Ad server
+    participant G as Go
+    participant C as Context
+    participant D as Demand
+    participant S as SSAI
+    A->>G: Break time and duration
+    G->>C: Look up pre-break scene
+    C-->>G: Cooking context
+    G->>D: Request video bids
+    D-->>G: Bids
+    G-->>A: Candidates or no-bid
+    A->>S: Final pod
+```
+
+**Full diagram**
 
 ```mermaid
 sequenceDiagram
@@ -231,6 +296,22 @@ Reveal your README design in layers.
 
 ### Live linear TV: Analyze each channel feed continuously
 
+**Whiteboard**
+
+```mermaid
+flowchart TD
+    H["Live HLS"] --> I["CPU ingest"]
+    I --> M["Speech/vision(GPU)"]
+    M --> K["Kafka"]
+    K --> F["Flink"]
+    F --> R["Redis context"]
+    R --> G["Go"]
+    P["Publisher player/<br />ad server"] <-->|overlay or candidates| G
+    G <-->|bids| D["SSP/DSP"]
+```
+
+**Full diagram**
+
 ```mermaid
 %%{init: {"flowchart": {"wrappingWidth": 200}}}%%
 flowchart TD
@@ -287,6 +368,21 @@ flowchart TD
 | **Combine** | Speech + vision → `20:15:00–20:15:06 UTC`: `pasta`, `cookware` in Redis |
 
 ### VOD: Analyze once, serve many viewers
+
+**Whiteboard**
+
+```mermaid
+flowchart TD
+    S["Video in S3"] --> W["SQS + Step<br />Functions"]
+    W --> B["Batch CPU/<br />GPU jobs"]
+    B --> DB["Postgres scenes"]
+    DB --> R["Redis cache"]
+    R --> G["Go"]
+    P["Publisher player/<br />ad server"] <-->|overlay or candidates| G
+    G <-->|bids| D["SSP/DSP"]
+```
+
+**Full diagram**
 
 ```mermaid
 %%{init: {"flowchart": {"wrappingWidth": 200}}}%%
