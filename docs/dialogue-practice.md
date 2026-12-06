@@ -170,13 +170,11 @@ Add details like break IDs, retries, or slot constraints if Jan wants to go deep
 
 ## Sequence Diagrams. Follow 1 cooking scene through whole system: [7 min]
 
-Analyze one pasta scene. Reuse its context for an overlay now and a video ad at the next break.
+**1. Show a cooking overlay. Say this while drawing:**
 
-**1. Show a cooking overlay**
-
-- Analyze HLS feed and store `pasta` and `cookware` by channel and source time in context store.
-- Player asks Go for an overlay. Go looks up scene from context store, asks SSP/DSP demand, and returns 1 ad or no-fill.
-- Player shows overlay ad if the viewer is still in that scene.
+- "First, our worker regularly analyzes live TV feed. It finds a cooking scene and already stored `pasta` + `cookware` by channel + source time in our context store.
+- Later, player asks Go API for an overlay (sends channel + source time). Go looks up scene from context store, makes bid request to SSP/DSP, then returns 1 overlay ad or no-fill to player.
+- Player shows overlay ad if the viewer is still in that scene."
 
 **Whiteboard**
 
@@ -217,9 +215,9 @@ sequenceDiagram
 
 **2. Fill an SCTE-35 break**
 
-- SSAI sees SCTE-35 ad break. Publisher’s ad server asks Go for video ad candidates.
-- Go looks up pre-break context, asks SSP/DSP demand, and returns candidates or no-bid by publisher's deadline.
-- Publisher's ad server builds ad pod. SSAI stitches it into the playlist.
+- "When publisher's SSAI sees a SCTE-35 ad break, its ad server asks Go API for video ad candidates (sends break time + duration).
+- Go looks up pre-break context, makes bid request to SSP/DSP, then returns candidates or no-bid by publisher's deadline.
+- Publisher's ad server builds ad pod. SSAI stitches it into viewer playlist."
 
 **Whiteboard**
 
