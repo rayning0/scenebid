@@ -2,37 +2,38 @@
 
 Q: Design a contextual ad platform for streaming video. It should understand what’s happening in a scene and show a relevant ad.
 
-A: Before I start, let's clarify your requirements.
+“Let's check what we must serve and what happens when we can’t.”
 
-1. Scope:
+Use assumed answers below. After each answer, add indicated words to whiteboard and say the follow-up.
 
-- Do I design **live linear TV** or **VOD**? (Assume live TV.)
-- Do we serve **ad overlays** in the program, **video ads in breaks**, or both? (Assume both.)
+| Ask Jan                                                                         | Write                                                        | Say aloud                                                                                                                                       |
+| ------------------------------------------------------------------------------- | ------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| “Should I start with live linear TV or VOD?”                                    | Start the functional line with `Live TV HLS → scene context` | “I’ll start with live TV. We analyze the publisher’s HLS feed and store what’s happening in each scene.”                                        |
+| “Should we support overlays, video ad breaks, or both?”                         | Append `overlay decision`                                  | “I assume both. For overlays, the player asks Go for a decision and renders the ad Go picks.”                                                   |
+| “For video ad breaks, do we return candidates or build the final ad pod?”       | Append `video candidates in breaks`                                  | “I’ll return video candidates. I assume publisher owns the player, ad server, and SSAI. Its ad server builds the ad pod and SSAI stitches it into playback.”                                      |
+| “How fast does the publisher need a response?”                                  | Under non-functional, write `Speed: p99 < 200 ms`            | “I assume < 200 ms for 99% of Go API responses.”                                                                                                |
 
-2. Ownership:
+**State 2 assumptions while writing last 2 lines.**
 
-- Does publisher **own video player, SSAI, and ad server**? (Assume YES.)
-- For video ad breaks, do we **assemble final ad pod** or return **eligible ad candidates** ? (Assume 2nd.)
-
-3. Timing:
-
-- **How quickly** does publisher need our answer? (Assume p99 < 200 ms)
+- Write `Accuracy: right ad for right scene`. Say “I assume the publisher sends the source position, so even a viewer 10 minutes behind gets an ad matched to the scene they’re watching.”
+- Write `Highly Available: fallback on failure`. Say “If context or bids arrive too late, we return no-fill by the deadline. The player can skip the overlay, and publisher SSAI can use its prepared fallback for the break.”
 
 ### Whiteboard
 
-Write these 2 lines during requirements discussion:
-
 ```text
-Functional: HLS → scene context | overlay decision | video candidates
-Non-functional: p99 < 200 ms | right scene | fallback on failure
+Functional:
+  Live TV HLS → scene context
+  overlay decision
+  video candidates in breaks
+Non-functional:
+  Speed: p99 < 200 ms
+  Accuracy: right ad for right scene
+  Highly Available: fallback on failure
+
+Scale: Skip for now
 ```
 
-Say aloud: “Go picks the overlay. The publisher builds and stitches the video pod.” Save the capacity math for high-level design. When you get there, write just the numbers that drive the design:
-
-```text
-10K channels → ~1,700 segments/s
-10M viewers → 50K decisions/s avg, 500K peak
-```
+"Let's skip scale estimation now. I'll do it in high-level design."
 
 ## Functional Requirements [5 min for all requirements]
 
@@ -43,15 +44,8 @@ Say aloud: “Go picks the overlay. The publisher builds and stitches the video 
 ## Non-Functional Requirements
 
 1. **Speed.** Meet the publisher’s deadline. Assume Go API has **p99 < 200 ms**.
-2. **Accuracy.** Match the scene to the viewer’s source position.
-3. **Availability.** During spikes or failures, return fallback or no-fill by the deadline.
-4. **Scale:**
-   1. Channels: **10K**
-   2. Segment process rate: 1 segment every 6 seconds = 10K/6 ≈ **1,700 segments/s**
-   3. Total concurrent viewers: **10M** (1K viewers/channel)
-   4. Ad opportunities: **3/viewer each 10 min**
-   5. Ad decision rate: 10M viewers * 3 ad ops/viewer / 600 s = **50K decisions/s**
-   6. Peak scale (Super Bowl) = 10x = **500K decisions/s**
+2. **Accuracy.** Match scene to viewer’s source position.
+3. **Highly Available.** During spikes or failures, return fallback or no-fill by the deadline.
 
 ## API/System Interface: [5 min]
 
@@ -66,7 +60,10 @@ Say who calls each API and who picks the ad.
 | `POST /overlay-decisions` | `channel + viewer source time → overlay + valid range` |
 | `POST /video-ad-candidates` | `channel + break source time + duration → candidates` |
 
-**Say aloud.** “The player asks about what the viewer is watching. Go picks the overlay or returns no-fill. For a video break, the publisher’s ad server asks for candidates. Go returns eligible ads or no-bid. The ad server builds the pod and SSAI stitches it.”
+**Say aloud as you write each row.**
+
+- **Overlay decisions.** “The player sends the channel and the viewer’s source time. Go picks one overlay and returns it with its valid time range, or returns no-fill.”
+- **Video ad candidates.** “The publisher’s ad server sends the channel, the break’s source time, and the break duration. Go returns eligible candidates or no-bid. The publisher’s ad server builds the pod, and SSAI stitches it.”
 
 **If Jan asks for example.** “For `cook1` at source time 20:15:04, Go returns a cookware overlay valid until 20:15:09. For a 60-second break at source time 20:15:14, Go might return two 30-second spots with prices and VAST references. The publisher gives us a wall-clock deadline for the response.” For VOD, use the asset ID and offset from the start of the asset.
 
@@ -178,7 +175,7 @@ sequenceDiagram
     participant P as Player
     participant G as Go
     participant C as Context
-    participant D as Demand
+    participant D as SSP/DSP
     P->>G: Channel and source time
     G->>C: Look up scene
     C-->>G: Pasta, cookware
@@ -221,7 +218,7 @@ sequenceDiagram
     participant A as Ad server
     participant G as Go
     participant C as Context
-    participant D as Demand
+    participant D as SSP/DSP
     participant S as SSAI
     A->>G: Break time and duration
     G->>C: Look up pre-break scene
@@ -252,7 +249,24 @@ sequenceDiagram
     Note over SSAI: Ad server builds final pod, SSAI stitches it
 ```
 
-## High-Level Design [15 min]. Only cover either live TV or VOD design, not both!
+## High-Level Design [15 min]. Cover either live TV or VOD design, not both!
+
+**Whiteboard**
+
+```text
+Scale:
+10K channels → ~1,700 segments/s
+10M viewers → 50K decisions/s avg (500K peak)
+```
+
+**Scale:**
+
+1. Channels: **10K**
+2. Segment process rate: 1 segment every 6 seconds = 10K/6 ≈ **1,700 segments/s**
+3. Total concurrent viewers: **10M** (1K viewers/channel)
+4. Ad opportunities: **3/viewer each 10 min**
+5. Ad decision rate: 10M viewers * 3 ad ops/viewer / 600 s = **50K decisions/s**
+6. Peak scale (Super Bowl) = 10x = **500K decisions/s**
 
 - Analyze each live HLS feed once. Share scene context across viewers.
 - Go matches source time to context and asks demand for bids.
@@ -301,7 +315,7 @@ Reveal your README design in layers.
 ```mermaid
 flowchart TD
     H["Live HLS"] --> I["CPU ingest"]
-    I --> M["Speech/vision(GPU)"]
+    I --> M["Speech/<br />Vision (GPU)"]
     M --> K["Kafka"]
     K --> F["Flink"]
     F --> R["Redis context"]
