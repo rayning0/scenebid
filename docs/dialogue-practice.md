@@ -327,9 +327,9 @@ Reveal your README design in layers.
 flowchart TD
     H["Live HLS"] --> I["CPU ingest"]
     I --> M["Speech/<br />Vision (GPU)"]
-    M --> K["Kafka"]
+    M --> K@{ shape: h-cyl, label: "Kafka" }
     K --> F["Flink"]
-    F --> R["Redis context"]
+    F --> R[("Redis context")]
     R --> G["Go"]
     P["Publisher player/<br />ad server"] <-->|overlay or candidates| G
     G <-->|bids| D["SSP/DSP"]
@@ -349,17 +349,17 @@ flowchart TD
     INGEST --> DECODE
     DECODE -->|audio windows| ASR["Speech-to-text:<br/>ECS service (GPU)"]
     DECODE -->|sampled frames| VISION["Vision inference:<br/>ECS service (GPU)"]
-    ASR --> K["Kafka: timestamped<br/>observations"]
+    ASR --> K@{ shape: h-cyl, label: "Kafka: timestamped<br/>observations" }
     VISION --> K
     K --> F["Flink: align/aggregate"]
-    F --> R["Redis: recent channel<br/>context"]
+    F --> R[("Redis: recent channel<br/>context")]
 
     SSAI["Publisher ad server/SSAI"] -->|candidate request| A["Go ad decisioning"]
     A -->|eligible candidates| SSAI
     SSAI -->|stitched manifest| P["Publisher player"]
     P -->|overlay request| A
     A -->|overlay decision| P
-    P --> E["Kafka: ad/<br/>playback events"]
+    P --> E@{ shape: h-cyl, label: "Kafka: ad/<br/>playback events" }
 
     R --> A
     A -->|bid request| B["SSP/DSP demand"]
@@ -400,8 +400,8 @@ flowchart TD
 flowchart TD
     S["Video in S3"] --> W["SQS + Step<br />Functions"]
     W --> B["Batch CPU/<br />GPU jobs"]
-    B --> DB["Postgres scenes"]
-    DB --> R["Redis cache"]
+    B --> DB[("Postgres scenes")]
+    DB --> R[("Redis cache")]
     R --> G["Go"]
     P["Publisher player/<br />ad server"] <-->|overlay or candidates| G
     G <-->|bids| D["SSP/DSP"]
@@ -420,8 +420,8 @@ flowchart TD
     W --> G["AWS Batch GPU jobs:<br/>speech/vision (ECS)"]
     CPU --> G
     G --> V["Validation/publishing"]
-    V --> D["PostgreSQL:<br/>scene metadata"]
-    D --> R["Redis: active<br/>scene context"]
+    V --> D[("PostgreSQL:<br/>scene metadata")]
+    D --> R[("Redis: active<br/>scene context")]
     R --> A["Go ad decisioning"]
     A -->|bid request| B["SSP/DSP demand"]
     B -->|bid response| A
@@ -432,7 +432,7 @@ flowchart TD
     SSAI -->|stitched manifest| PLAYER["Publisher player:<br/>contextual overlay"]
     PLAYER -->|overlay request| A
     A -->|overlay decision| PLAYER
-    PLAYER --> E["Kafka: playback/<br/>ad events"]
+    PLAYER --> E@{ shape: h-cyl, label: "Kafka: playback/<br/>ad events" }
 
     %% Layout: keep player/Kafka events in middle and publisher VOD origin/SSAI on right.
     ORIGIN ~~~ SSAI

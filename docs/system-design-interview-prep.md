@@ -974,10 +974,10 @@ Your design could use it like this:
 %%{init: {"flowchart": {"wrappingWidth": 180}}}%%
 flowchart LR
     classDef wide width:180px;
-    W["AI workers"] --> K["Kafka observations"]
+    W["AI workers"] --> K@{ shape: h-cyl, label: "Kafka observations" }
     K --> F["Flink context<br />processing"]
-    F --> R["Redis: recent context"]
-    F --> D["PostgreSQL:<br />retained context"]
+    F --> R[("Redis: recent context")]
+    F --> D[("PostgreSQL:<br />retained context")]
     class W,K,F,R,D wide
 ```
 
@@ -1649,9 +1649,9 @@ flowchart TD
     classDef wide width:180px;
     H["Publisher HLS feeds"] --> I["Channel ingest<br />workers"]
     I --> M["Inference<br />worker pool"]
-    M --> K["Kafka observations"]
+    M --> K@{ shape: h-cyl, label: "Kafka observations" }
     K --> F["Flink context<br />aggregation"]
-    F --> R["Redis: recent context"]
+    F --> R[("Redis: recent context")]
     class H,I,M,K,F,R wide
 ```
 
