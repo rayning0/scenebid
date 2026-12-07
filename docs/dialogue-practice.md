@@ -455,3 +455,37 @@ flowchart TD
 - **Publish.** Validate the results, index the scenes in **PostgreSQL**, and cache frequently read context in **Redis**.
 
 ## Deep Dives [10 min]
+
+### How do you know which scene this viewer is watching, and is its context ready in time?
+
+**Whiteboard**
+
+```text
+Segment PDT       00:10:30.000Z
+Frame PTS offset  216,000 ÷ 90,000 = 2.4 sec
+Frame source time 00:10:32.400Z
+Viewer wall clock 00:20:32.400Z (10 min behind)
+```
+
+**Say aloud.** “Program date-time anchors the segment to source UTC. I subtract the segment’s starting PTS from the frame’s PTS to get 216,000 ticks. At 90,000 ticks per second, that’s 2.4 seconds into the segment. The DVR viewer sends the channel and source position, 00:10:32.400, so Go finds the cooking scene even though it’s 00:20:32 on the wall clock. If PTS resets after a discontinuity, I use a fresh time anchor. I change the feed epoch if the old and new timelines can reuse the same source position.”
+
+**Is it ready in time?**
+
+- **Overlay.** The context, decision, and creative all need to be ready while the scene is still on screen. If the viewer has passed the overlay’s time range, skip it.
+- **Video break.** The publisher’s ad server needs candidates by its wall-clock cutoff, early enough to build the pod and give SSAI time to stitch it. Go uses the break’s mapped source position to find eligible pre-break context.
+- **Missing or stale context.** Use the agreed generic fallback or return no-fill for an overlay or no-bid for video candidates. If the feed keeps arriving too late, measure how much time goes to playlist polling, inference, and ad preparation.
+
+[Program date-time and PTS](system-design-interview-prep.md#what-are-program-date-time-and-pts-and-how-do-they-relate-to-wall-clock-time) · [Match a live scene to the viewer](system-design-interview-prep.md#how-do-i-match-a-live-scene-to-what-this-viewer-sees)
+
+### Why pick these services?
+
+Say the matching line as you draw each box. The rates are illustrative, and the switch depends on what the simpler design can handle in a load test.
+
+- **ECS for live CPU and GPU workers.** “I’d start with one machine. At roughly 1,700 segments a second, I need more workers if one machine can’t keep context fresh. ECS keeps the workers running and lets me add vision capacity without adding speech or CPU ingest capacity.”
+- **Kafka for live observations.** “I’d start by writing results straight to Postgres. At about 3,300 observations a second, a one-minute outage leaves about 200,000 records to catch up on. I’d add Kafka if the Postgres path can’t absorb and replay that backlog without slowing scene lookups, or if several consumers need to replay independently.”
+- **Flink for joining live results.** “A worker can combine speech and vision for one segment. I’d add Flink when that worker falls behind or we need it to recover unfinished joins after a crash. For example, publish ‘cookware’ now, then add ‘pasta’ when speech arrives for the same six seconds.”
+- **Redis for scene lookups.** “I’d start with indexed Postgres reads and a short cache inside Go. If repeated reads during a break exceed our lookup budget, share recent context in Redis. At 500K decisions a second, even a 95% local cache hit rate can leave 25K lookups a second if each decision needs one lookup.”
+- **Step Functions for VOD.** “One script is fine for a few simple jobs. I’d switch when coordinating retries and tracking what finished gets in the way. If vision fails on chunk 18, the workflow can retry it and reuse completed chunks before publishing.”
+- **AWS Batch for VOD.** “I’d start with one CPU and GPU worker. If uploads arrive faster than they can finish and the queue keeps growing, Batch can schedule CPU and GPU jobs on suitable machines. Step Functions decides what runs next. Batch decides where the job runs.”
+
+[Live scaling tradeoffs](system-design-interview-prep.md#when-do-i-need-ecs-kafka-flink-and-redis) · [VOD workflow and scheduling](system-design-interview-prep.md#where-do-step-functions-and-aws-batch-fit)
