@@ -467,15 +467,86 @@ Frame source time 00:10:32.400Z
 Viewer wall clock 00:20:32.400Z (10 min behind)
 ```
 
-**Say aloud.** “Program date-time anchors the segment to source UTC. I subtract the segment’s starting PTS from the frame’s PTS to get 216,000 ticks. At 90,000 ticks per second, that’s 2.4 seconds into the segment. The DVR viewer sends the channel and source position, 00:10:32.400, so Go finds the cooking scene even though it’s 00:20:32 on the wall clock. If PTS resets after a discontinuity, I use a fresh time anchor. I change the feed epoch if the old and new timelines can reuse the same source position.”
+**Say aloud (about 45 seconds).**
 
-**Is it ready in time?**
+> “We put the analyzed scene and the viewer’s playhead on the same source timeline. Program date-time puts this segment at 00:10:30. The cooking frame is 216,000 PTS ticks later. At 90,000 ticks per second, that’s 2.4 seconds, so its source time is 00:10:32.400. The publisher SDK maps its playhead to that same timeline. If SSAI rewrites it, we use the publisher’s mapping back to source content. Even ten minutes behind live, the player sends that source position, and Go finds the interval containing it for that channel and feed epoch.
+>
+> “For an overlay, the ad has to be ready while the scene is still on screen. For a video break, I look up pre-break context and return candidates by the publisher’s wall-clock cutoff so it can build and stitch the pod. If eligible context is missing or stale, I use the agreed fallback.”
 
-- **Overlay.** The context, decision, and creative all need to be ready while the scene is still on screen. If the viewer has passed the overlay’s time range, skip it.
-- **Video break.** The publisher’s ad server needs candidates by its wall-clock cutoff, early enough to build the pod and give SSAI time to stitch it. Go uses the break’s mapped source position to find eligible pre-break context.
-- **Missing or stale context.** Use the agreed generic fallback or return no-fill for an overlay or no-bid for video candidates. If the feed keeps arriving too late, measure how much time goes to playlist polling, inference, and ad preparation.
+**If Jan asks how to test readiness.** If candidates are due at `00:20:40.000Z` and I reserve 200 ms for decisioning, eligible pre-break context needs to be readable by `00:20:39.800Z`. If it misses that mark, use the agreed fallback or return no-bid. For overlays, skip the ad if the playhead has passed its time range. The timing budget is illustrative.
+
+**If Jan asks about PTS resets.** After a discontinuity, use a fresh time anchor to map PTS to source time. Change the feed epoch if the old and new timelines can reuse the same source position for different content. If the mapping is unclear, treat the context as unavailable.
 
 [Program date-time and PTS](system-design-interview-prep.md#what-are-program-date-time-and-pts-and-how-do-they-relate-to-wall-clock-time) · [Match a live scene to the viewer](system-design-interview-prep.md#how-do-i-match-a-live-scene-to-what-this-viewer-sees)
+
+### A live cue arrives. How do ads get selected, stitched, and measured?
+
+**Say aloud (about one minute).**
+
+> “The publisher’s SSAI detects an SCTE-35 cue for a 60-second break. Its ad server asks Kontext for candidates, sending the break ID, channel, break position on the source timeline, allowed ad durations, and a wall-clock response deadline.
+>
+> “Kontext uses the **break’s source position** to look up the latest eligible pre-break scene. Say it’s the pasta scene. The Go service adds the cookware context to an OpenRTB request to an SSP, filters the responses against the publisher’s constraints, and returns eligible candidates with their durations and VAST references by the deadline.
+>
+> “The **publisher’s ad server builds the final pod** across its demand sources. It can choose a 30-second cookware ad and two 15-second ads, subject to competitive separation. The **publisher’s SSAI** checks that the media is ready and stitches it into the viewer’s HLS playlist.
+>
+> “We measure playback separately. A bid win tells me the auction selected a bid. For each creative, I want start, quartile, and completion events from the publisher’s measurement integration. If the viewer leaves during the first ad, I shouldn’t count a start for the second.”
+
+If Jan interrupts, answer the failure case in one sentence and return to the flow.
+
+| Jan asks | You say |
+|---|---|
+| **“The cue arrived late. Now what?”** | “Use eligible context that’s already available and only call demand if there’s time left. Otherwise return no candidates by the cutoff so SSAI can use its prepared fallback.” |
+| **“The highest bid can’t be stitched.”** | “The publisher uses the next eligible, ready creative that fits. A higher CPM is only useful if the ad can actually play.” |
+| **“You filled only 45 of 60 seconds.”** | “The publisher fills the remaining 15 seconds with approved fallback media and resumes the live program at the planned boundary.” |
+| **“The player downloaded the whole ad. Did it complete?”** | “A download can happen ahead of playback. I’d use a player playback event to establish that it reached completion and label server-side segment tracking as an estimate.” |
+
+**Memorize.** “Kontext returns contextual candidates. The publisher ad server builds the pod. SSAI stitches it. Playback events tell us what ran.”
+
+### It’s the Super Bowl and an entire audience reaches the break together. What breaks first?
+
+**Whiteboard**
+
+```text
+120K candidate calls ÷ 6 sec = 20K requests/sec
+20K × 3 SSPs = up to 60K outbound requests/sec
+```
+
+**Say aloud (about one minute).**
+
+> “I’d size for the busiest break. If 120,000 sessions each need one candidate request within six seconds, that’s 20,000 requests a second during the burst. I’d also test a sharper one-second spike. These numbers are illustrative.
+>
+> “My first suspect is the calls to demand partners. If every request goes to three SSPs, that’s up to 60,000 outbound requests a second. Viewers can share the same pre-break scene context, so I’d load it into cache before the rush and group simultaneous requests for the same missing entry. The ad rules can still differ by session. I’d test where requests pile up and limit how many are in flight per publisher and SSP.
+>
+> “I’d stop waiting for bids while there’s still time to check them and reply. I’d return any eligible candidates or no-bid. The publisher’s ad server builds the pod. If our service is slow or unreachable, SSAI uses its prepared fallback so playback keeps moving.
+>
+> I’d prewarm it and coalesce simultaneous cache misses."
+
+**What does “prewarm and coalesce” mean?**
+
+- **Prewarm means load it before the rush.** Flink writes available football scene windows to Redis as analysis finishes. If the break cue comes early enough, Go can find the eligible pre-break context and cache that lookup ahead of the burst. For example, cache “football, touchdown” for `p1:sports:e1:b14` under one agreed context policy. If analysis is late, the cue alone can’t supply those tags.
+- **"Coalesce simultaneous cache misses" (Request Collapsing / Singleflight)**
+
+  Even with prewarming, edge cases happen—such as a delayed SCTE-35 marker, a late-arriving AI inference result, or a regional cache node failing over—causing the key to be missing when millions of requests hit at the exact same millisecond (a **cache stampede** or **thundering herd**).
+  - **How it works:** Instead of letting 50,000 concurrent ad-server threads all experience a cache miss and simultaneously hammer the upstream Flink state store or database for the exact same `pod_14` key, **request coalescing** (often called the **Singleflight pattern**) groups all identical in-flight requests on each server node.
+  - **Payoff:** Only **1 request** actually goes upstream to fetch or compute the missing context; the other **49,999 requests wait in memory** for a few milliseconds and share that single result once it returns—protecting your backend from melting down.
+
+```text
+Flink → Redis scene windows → Go preloads shared break context
+Burst → Go local cache hit → reuse context
+      → local miss → one Redis lookup per key per Go instance
+Shared context → apply each session’s ad rules and request bids
+```
+
+**If Jan pushes deeper**
+
+| Jan asks | You say |
+|---|---|
+| **“Can you cache the same answer for everyone?”** | “I can share scene context by feed and break. I reuse candidate responses only where the demand contract and eligibility rules allow it. A retry for the same session and opportunity can reuse its original response if it is still valid.” |
+| **“What if one SSP slows down?”** | “Limit how many calls are waiting on that SSP. Once it reaches the limit, use other eligible partners if there’s time. Give each publisher its own limits so one event can’t crowd out everyone else.” |
+| **“Why not queue the excess traffic?”** | “Queue only work that can still finish before the cutoff. If it can’t, return no-bid while the publisher still has time for its fallback.” |
+| **“How do you know the design worked?”** | “Load-test a synchronized break with one slow SSP. Track deadline misses, fill, and playback continuity separately. Fill can drop while the stream still plays cleanly.” |
+
+[Super Bowl traffic and failure scenarios](system-design-interview-prep.md#how-do-i-handle-super-bowl-traffic-and-failures)
 
 ### Why pick these services?
 
