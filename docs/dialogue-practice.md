@@ -170,54 +170,14 @@ Add details like break IDs, retries, or slot constraints if Jan wants to go deep
 
 ## Sequence Diagrams. Follow 1 cooking scene through whole system: [7 min]
 
-**1. Show a cooking overlay. Say this while drawing:**
+**1. Fill an SCTE-35 break. Say this while drawing:**
 
-- "First, our worker regularly analyzes live TV feed. It finds a cooking scene and already stored `pasta` + `cookware` by channel + source time in our context store.
-- Later, player asks Go API for an overlay (sends channel + source time). Go looks up scene from context store, makes bid request to SSP/DSP, then returns 1 overlay ad or no-fill to player.
-- Player shows overlay ad if the viewer is still in that scene."
-
-**Whiteboard**
-
-```mermaid
-sequenceDiagram
-    participant P as Player
-    participant G as Go
-    participant C as Context
-    participant D as SSP/DSP
-    P->>G: Channel and source time
-    G->>C: Look up scene
-    C-->>G: Pasta, cookware
-    G->>D: Request overlay bids
-    D-->>G: Bids
-    G-->>P: Selected overlay or no-fill
-```
-
-**Full diagram**
-
-```mermaid
-sequenceDiagram
-    participant Feed as Publisher HLS feed
-    participant Analysis as Analysis worker/<br/>Context store
-    participant Player as Publisher Player SDK
-    participant Decision as Go decision service
-    participant Demand as SSP/DSP demand
-
-    Feed->>Analysis: Cooking scene: video/audio
-    Note over Analysis: Store cooking context by channel + content time
-    Player->>Decision: Get overlay opportunity + request ad
-    Decision->>Analysis: Look up context for this scene
-    Analysis-->>Decision: Cooking, pasta, cookware
-    Decision->>Demand: Request eligible overlay demand
-    Demand-->>Decision: Eligible cookware ad, or no-bid
-    Decision-->>Player: Overlay decision, or no-fill
-    Note over Player: Show overlay while cooking scene plays
-```
-
-**2. Fill an SCTE-35 break**
-
-- "When publisher's SSAI sees a SCTE-35 ad break, its ad server asks Go API for video ad candidates (sends break time + duration).
-- Go looks up pre-break context, makes bid request to SSP/DSP, then returns candidates or no-bid by publisher's deadline.
+- "First, our AI worker regularly analyzes live TV feed. It finds a cooking scene and already stored `cookware` by channel + source time in our context store.
+- When publisher's SSAI sees a SCTE-35 ad break, its ad server asks Go API for video ad candidates (sends channel, break source time, + duration).
+- Go looks up pre-break context, makes bid request to SSP/DSP, then returns candidates (or no-bid) by publisher's deadline.
 - Publisher's ad server builds ad pod. SSAI stitches it into viewer playlist."
+
+If you only draw this ad break example, say: "For the ad overlay, it's almost this same diagram, except the publisher's player calls our Go API, sending its source position."
 
 **Whiteboard**
 
@@ -255,6 +215,49 @@ sequenceDiagram
     Demand-->>Decision: Video ad response, or no-bid
     Decision-->>SSAI: Eligible candidates or no-bid
     Note over SSAI: Ad server builds final pod, SSAI stitches it
+```
+
+**2. Show a cooking overlay:**
+
+- "First, our AI worker regularly analyzes live TV feed. It finds a cooking scene and already stored `pasta` + `cookware` by channel + source time in our context store.
+- Later, player asks Go API for an overlay (sends channel + source time). Go looks up scene from context store, makes bid request to SSP/DSP, then returns 1 overlay ad (or no-fill) to player.
+- Player shows overlay ad if the viewer is still in that scene."
+
+**Whiteboard**
+
+```mermaid
+sequenceDiagram
+    participant P as Player
+    participant G as Go
+    participant C as Context
+    participant D as SSP/DSP
+    P->>G: Channel and source time
+    G->>C: Look up scene
+    C-->>G: Pasta, cookware
+    G->>D: Request overlay bids
+    D-->>G: Bids
+    G-->>P: Selected overlay or no-fill
+```
+
+**Full diagram**
+
+```mermaid
+sequenceDiagram
+    participant Feed as Publisher HLS feed
+    participant Analysis as Analysis worker/<br/>Context store
+    participant Player as Publisher Player SDK
+    participant Decision as Go decision service
+    participant Demand as SSP/DSP demand
+
+    Feed->>Analysis: Cooking scene: video/audio
+    Note over Analysis: Store cooking context by channel + content time
+    Player->>Decision: Get overlay opportunity + request ad
+    Decision->>Analysis: Look up context for this scene
+    Analysis-->>Decision: Cooking, pasta, cookware
+    Decision->>Demand: Request eligible overlay demand
+    Demand-->>Decision: Eligible cookware ad, or no-bid
+    Decision-->>Player: Overlay decision, or no-fill
+    Note over Player: Show overlay while cooking scene plays
 ```
 
 ## High-Level Design [15 min]. Cover either live TV or VOD design, not both!
