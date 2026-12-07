@@ -521,6 +521,8 @@ If Jan interrupts, answer the failure case in one sentence and return to the flo
 >
 > I’d prewarm it and coalesce simultaneous cache misses."
 
+**Memorize.** “Size the burst, share the scene lookup, and protect playback. Reuse the pre-break context, cap demand fan-out, and return the candidates you have by the cutoff so publisher SSAI has time to use its fallback.”
+
 **What does “prewarm and coalesce” mean?**
 
 - **Prewarm means load it before the rush.** Flink writes available football scene windows to Redis as analysis finishes. If the break cue comes early enough, Go can find the eligible pre-break context and cache that lookup ahead of the burst. For example, cache “football, touchdown” for `p1:sports:e1:b14` under one agreed context policy. If analysis is late, the cue alone can’t supply those tags.
@@ -547,6 +549,14 @@ Shared context → apply each session’s ad rules and request bids
 | **“How do you know the design worked?”** | “Load-test a synchronized break with one slow SSP. Track deadline misses, fill, and playback continuity separately. Fill can drop while the stream still plays cleanly.” |
 
 [Super Bowl traffic and failure scenarios](system-design-interview-prep.md#how-do-i-handle-super-bowl-traffic-and-failures)
+
+### How would you prove contextual ads improve results?
+
+> “I’d pilot one publisher and one ad format. First I’d run in shadow mode to check that the scene matches are accurate, safe, and ready by the deadline. Then I’d compare contextual selection with the publisher’s existing approach, keeping demand access and placement rules comparable. For video breaks, I’d measure revenue per eligible opportunity, with fill, deadline misses, playback disruption, and brand safety as guardrails.”
+
+### What if the channel worker dies or one model falls behind?
+
+> “If the ingest worker dies, another worker takes over the feed from its last known progress, with a small overlap. Stable observation IDs let us deduplicate repeats. If vision falls behind but speech is ready, I can publish partial context and mark vision as missing. If the placement requires visual safety evidence, or the context is stale, I use the agreed fallback.”
 
 ### Why pick these services?
 
