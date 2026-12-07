@@ -34,6 +34,7 @@ Rehearsal guide for Jan’s interview. The [SceneBid README](../README.md) docum
     - [What goes into and comes out of each VOD step?](#what-goes-into-and-comes-out-of-each-vod-step)
   - **Live timeline and program identity**
     - [What are program date-time and PTS, and how do they relate to wall-clock time?](#what-are-program-date-time-and-pts-and-how-do-they-relate-to-wall-clock-time)
+    - [What is an epoch and why do we need it in our Kafka and Redis keys?](#what-is-an-epoch-and-why-do-we-need-it-in-our-kafka-and-redis-keys)
     - [How do I match a live scene to what this viewer sees?](#how-do-i-match-a-live-scene-to-what-this-viewer-sees)
     - [How does EPG help identify the program?](#how-does-epg-help-identify-the-program)
   - **Sampling cadence and analysis windows**
@@ -597,6 +598,20 @@ Assume one publisher source timeline per channel/feed epoch. The HLS ingest belo
 
 The next question shows the conversion using actual PTS tick values and explains how to handle a change in timeline. [Live scene matching walkthrough](#how-do-i-match-a-live-scene-to-what-this-viewer-sees)
 
+## What is an epoch and why do we need it in our Kafka and Redis keys?
+
+> “A feed epoch is a generation ID for a channel’s source timeline. I keep it in the key so a new feed can’t accidentally reuse an old scene’s position. When the PTS counter reaches its maximum and starts again at zero, we keep the same epoch.”
+
+In `p1:cook1:e9`, `p1` is the publisher, `cook1` is the channel, and `e9` is the feed epoch. Kafka uses this key to group observations from that timeline. Redis uses it in keys like `ctx:{p1:cook1:e9}:windows` to keep cached scenes for each generation separate.
+
+| What happened? | What ingest does |
+|---|---|
+| **The PTS counter starts again at zero after reaching its maximum.** In MPEG-TS, it has 33 bits and ticks 90,000 times per second. It repeats every `2^33 / 90,000` seconds, about 26 hours and 31 minutes. If the counter starts above zero, the first return to zero happens sooner. | Account for the counter starting again at zero when calculating offsets and map to source UTC using the HLS program date-time anchor. If a frame still follows the previous one on the same timeline, keep `e9`. [ITU-T MPEG-TS timestamp specification](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.222.0-199507-S%21%21PDF-E&lang=e&type=items#page=50) |
+| **Unexpected reset or jump.** An encoder can restart, playout can switch inputs, or a stitched stream can change timestamp sequences. A reset may start at zero or another value. | Use `#EXT-X-DISCONTINUITY` when signaled and re-establish the PTS-to-source-time mapping from a trusted anchor. For example, PTS can restart at zero while the new segment’s program date-time advances to `20:16:00Z`. Keep `e9` if source positions still identify the right content. [HLS discontinuity rules](https://www.rfc-editor.org/rfc/rfc8216.html#section-4.3.2.3) · [HLS source-time mapping](https://www.rfc-editor.org/rfc/rfc8216.html#section-6.2.1) |
+| **A replacement feed reuses a source position.** For example, the same channel and source time can now point to sports instead of the cooking scene cached earlier. | Start `e10` and use it for new Kafka observations and Redis lookups. Use the generation that matches the publisher’s playback mapping. If the mapping is unclear, treat context as unavailable until it is resolved. |
+
+Send mapped **source UTC** as event time to Flink. Keep raw PTS and playlist sequence numbers for diagnostics and segment tracking. An epoch separates timelines. It does not repair a missing time anchor. Track expected returns to zero and unexpected timestamp jumps separately, since the counter period says nothing about how often a particular FAST feed restarts.
+
 ## How do I match a live scene to what this viewer sees?
 
 Assume the publisher gives Kontext an HLS feed with a reliable `#EXT-X-PROGRAM-DATE-TIME` mapping, and the publisher agrees to send player or break positions on that same content timeline.
@@ -1002,26 +1017,29 @@ If downstream processing needs an extracted frame or evidence file, a message co
 I’d start with one topic for **timestamped channel observations**:
 
 ```text
-Topic: channel-observations
-Key:   publisher_id + channel_id
+Topic: live.observations
+Key:   publisher_id + channel_id + feed_epoch
 Value: timestamped observation
 ```
 
 For example:
 
 ```text
-Key:
-publisher-1:cooking-channel
+Topic:     live.observations
+Partition: 3
+Offset:    104810
+Key:       p1:cook1:e9
 ```
 
-A vision observation:
+The partition and offset are Kafka metadata. Below is the value of that one record, a vision observation for segment 104:
 
 ```json
 {
-  "event_id": "vision-seg104-frame1",
+  "event_id": "p1:cook1:e9:seg104:vision:v1",
   "event_type": "vision_observation",
-  "publisher_id": "publisher-1",
-  "channel_id": "cooking-channel",
+  "publisher_id": "p1",
+  "channel_id": "cook1",
+  "feed_epoch": "e9",
   "media_start_pdt": "2026-11-29T20:15:00.000Z",
   "media_end_pdt": "2026-11-29T20:15:06.000Z",
   "observed_frame_times": [
@@ -1044,15 +1062,16 @@ A transcription observation for the same channel and interval:
 
 ```json
 {
-  "event_id": "speech-seg104",
+  "event_id": "p1:cook1:e9:seg104:speech:v1",
   "event_type": "transcript_observation",
-  "publisher_id": "publisher-1",
-  "channel_id": "cooking-channel",
+  "publisher_id": "p1",
+  "channel_id": "cook1",
+  "feed_epoch": "e9",
   "media_start_pdt": "2026-11-29T20:15:01.500Z",
   "media_end_pdt": "2026-11-29T20:15:04.500Z",
   "transcript": "Add the pasta to the pan.",
   "model_version": "speech-model-v1",
-  "processed_at": "2026-11-29T20:15:08.000Z"
+  "processed_at": "2026-11-29T20:15:15.000Z"
 }
 ```
 
@@ -1066,7 +1085,7 @@ The key detail is that each observation contains:
 - **When was it processed?**
 - **Which model and source produced it?**
 
-`media_start_pdt` is the event’s content-time reference. `processed_at` measures when the system finished the work. We don’t substitute one for the other.
+`media_start_pdt` is the event’s content-time reference. `processed_at` measures when the system finished the work. In MPEG-TS, PTS is a media-clock value. Convert it to a source UTC time with the playlist’s time anchor. Keep that source time separate from processing time and the Kafka record timestamp.
 
 ## How should I organize Kafka topics?
 
@@ -1074,9 +1093,9 @@ I’d keep the initial topic design simple:
 
 | Topic | What goes into it | Example key |
 |---|---|---|
-| `channel-observations` | Vision and transcription observations. | `publisher_id:channel_id` |
-| `channel-context` | Aggregated scene or short-window context produced downstream. | `publisher_id:channel_id` |
-| `ad-playback-events` | Decisions, impressions, ad starts, completions, and errors, as supported by the integration. | Depends on the ordering and processing needs. |
+| `live.observations` | Vision and transcription observations. | `publisher_id:channel_id:feed_epoch` |
+| `live.context` | Aggregated scene or short-window context produced downstream. | `publisher_id:channel_id:feed_epoch` |
+| `ad.playback.events` | Decisions, impressions, ad starts, completions, and errors, as supported by the integration. | Depends on the ordering and processing needs. |
 
 You could split vision and transcription into separate topics if they have different producers, security rules, retention, throughput, or consumers:
 
@@ -1085,23 +1104,25 @@ channel-vision-observations
 channel-transcript-observations
 ```
 
-That’s a reasonable evolution, not something I’d add automatically.
+Start with the combined topic because one Flink job reads both. Split the topics when, for example, vision needs longer retention or a separate consumer. Keep media bytes in the media store and put only observations or references in Kafka. A separate segment-pointer topic is useful if polling and inference need a durable handoff. In the README design the ingest worker calls inference directly, so that topic is optional.
 
-Likewise, the `ad-playback-events` topic is **separate from content analysis**. Its best partition key depends on whether a consumer needs ordering by decision, session, campaign, or something else. There isn’t one universally correct key for all event-processing jobs.
+Match key encoding and partitioning if you want the same partition numbers in separate topics. Those are still separate logs. Equal counts and keys alone don’t place both records on the same Flink worker. Flink groups by feed key and uses source times to join them. This can move records between workers. Size retention for the outage you need to recover from. Two hours can work for replaceable live observations if recovery and catch-up fit inside that period. The guide’s seven-day example is a separate recovery assumption. [Kafka recovery example](#how-do-i-recover-with-seven-days-of-kafka-retention)
+
+Likewise, the `ad.playback.events` topic is **separate from content analysis**. Its best partition key depends on whether a consumer needs ordering by decision, session, campaign, or something else. There isn’t one universally correct key for all event-processing jobs.
 
 ## How do I partition Kafka by channel?
 
 Suppose:
 
 ```text
-Topic: channel-observations
+Topic: live.observations
 Partitions: 64
 ```
 
 The producer sends each event with a key such as:
 
 ```text
-publisher-1:cooking-channel
+p1:cook1:e9
 ```
 
 With a consistent key-based partitioner and an unchanged partition count, records with the same key go to the same partition.
@@ -1110,21 +1131,28 @@ A possible distribution might be:
 
 | Channel key | Example partition |
 |---|---:|
-| `publisher-1:cooking-channel` | 3 |
-| `publisher-1:news-channel` | 8 |
-| `publisher-2:sports-channel` | 3 |
+| `p1:cook1:e9` | 3 |
+| `p1:news1:e2` | 8 |
+| `p2:sport1:e3` | 3 |
 
 The numbers are illustrative; multiple channels can share a partition.
 
-For the cooking channel, the stream might contain:
+Here is a slice of that **one topic**. It has partitions 0–63. Each partition has its own offsets and can contain records from many feeds. The placements and offsets are illustrative.
 
 ```text
-Partition 3:
-
-1. cooking-channel → vision observation, 20:15:00–20:15:06
-2. cooking-channel → transcript observation, 20:15:01–20:15:04
-3. cooking-channel → vision observation, 20:15:06–20:15:12
+live.observations (64 partitions)
+  Partition 3
+    104810  p1:cook1:e9    vision  seg104  20:15:00–06
+    104811  p2:sport1:e3   speech  seg550  20:15:00–06
+    104812  p1:cook1:e9    vision  seg105  20:15:06–12
+    104813  p1:cook1:e9    speech  seg104  20:15:01.5–04.5
+  Partition 8
+    98201   p1:news1:e2    vision  seg880  20:15:00–06
+    98202   p1:news1:e2    speech  seg880  20:15:02–05
+  Other partitions omitted
 ```
+
+Notice that speech for segment 104 was appended **after** vision for segment 105. Kafka preserves offset order within the partition. It does not sort by the time in the video. Flink uses the source interval to put late speech back with segment 104. [Kafka partition ordering](https://kafka.apache.org/43/design/design/)
 
 ### Why key by channel?
 
@@ -1132,9 +1160,10 @@ It makes channel-based processing natural:
 
 > “All observations for the same channel go through the same logical stream, so a consumer can maintain channel-specific context.”
 
-For **10,000 channels**, imagine one Kafka topic named `channel-observations` with **64 partitions** for an initial load test. A topic is the named stream. A partition is one ordered log within that stream. The key tells the producer which log to write to. For example, the cooking channel’s vision and transcript records both use `publisher-1:cooking-channel`, so both go to partition 3 in the example above. The sports channel can share partition 3 and still have its own records and Flink state. With 10,000 channel keys, you would average about **156 keys per partition** if they were evenly distributed.
+For **10,000 channels**, imagine one Kafka topic named `live.observations` with **64 partitions** for an initial load test. A topic is the named stream. A partition is one ordered log within that stream. The key tells the producer which log to write to. For example, the cooking channel’s vision and transcript records both use `p1:cook1:e9`, so both go to partition 3 in the example above. The sports channel can share partition 3 and still have its own records and Flink state. With 10,000 channel keys, you would average about **156 keys per partition** if they were evenly distributed.
 
 - **Estimate the record rate.** If each channel publishes one vision record and one transcript record every six seconds, that’s about **3,300 records/s** across the topic, or **52 records/s per partition** on average. At 1 KB per record, that’s about **3.3 MB/s** before replication. These are observations, independent of the viewer-facing ad request rate.
+- **Compare 64, 128, and 256.** At about 3,300 combined speech and vision records/s, the averages are **52, 26, and 13 records/s per partition**, respectively. Gemini’s 13/s estimate at 128 partitions assumes a vision-only topic with one record per segment. Start with 64 as a load-test baseline. Try 128 or 256 if you need more parallel Kafka readers for bursts or recovery and the work can actually be spread across them. One reader can handle multiple partitions. The partition count bounds useful parallelism at the Kafka source for that topic and group, while Flink’s downstream operators and GPU services are sized separately. More partitions also add broker and operational overhead.
 - **Check the busiest partition.** The average hides uneven traffic. Suppose partition 3 receives 200 records/s during synchronized fetch batches and its consumer processes 150/s. Its backlog grows by 50 records/s while that burst lasts. Check whether it catches up before the context is too old to serve.
 - **Fix the bottleneck you measured.** If several busy feeds land together, redistribute them across more partitions and give the consumer group capacity to read those partitions. If one feed alone produces 200 records/s, adding partitions leaves that key together. First reduce excess observations or parallelize the expensive work before grouping by feed. If every partition falls behind because Redis writes are blocked, fix the Redis write path.
 
