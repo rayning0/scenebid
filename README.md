@@ -65,23 +65,23 @@ Place `TV_Commercials_1977.mp4` in `data/input/` before starting the demo. You c
 
 - Start of video, showing Oscar Mayer bologna commercial. No overlay ad yet:
 
-![Start of video. Oscar Mayer commercial.](https://github.com/rayning0/scenebid/blob/main/img/scenebid_demo_no_ad.png)
+![Start of video. Oscar Mayer commercial.](img/scenebid_demo_no_ad.png)
 
 - At 22.5 secs, it shows overlay ad #1 at bottom of video. It's for Oscar Mayer Bologna. Clicking "Learn more" link opens Oscar Mayer site:
 
-![Oscar Mayer Bologna overlay ad](https://github.com/rayning0/scenebid/blob/main/img/scenebid_demo_ad1.png)
+![Oscar Mayer Bologna overlay ad](img/scenebid_demo_ad1.png)
 
 - At 67.5 secs, overlay ad #2, for Del Monte corn:
 
-![Del Monte corn overlay ad](https://github.com/rayning0/scenebid/blob/main/img/scenebid_demo_ad2.png)
+![Del Monte corn overlay ad](img/scenebid_demo_ad2.png)
 
 - At 157.5 secs, overlay ad #3, for "Hardy Boys and Nancy Drew Mysteries" TV show:
 
-![Hardy Boys TV show overlay ad](https://github.com/rayning0/scenebid/blob/main/img/scenebid_demo_ad3.png)
+![Hardy Boys TV show overlay ad](img/scenebid_demo_ad3.png)
 
 - At 187.5 secs, overlay ad #4, for Triscuit wafers:
 
-![Triscuit overlay ad](https://github.com/rayning0/scenebid/blob/main/img/scenebid_demo_ad4.png)
+![Triscuit overlay ad](img/scenebid_demo_ad4.png)
 
 3. In 2 cases, we see overlay ads:
 
